@@ -5,14 +5,16 @@
  * §4 acknowledgement gates confirm and retracts when the trade changes, and a
  * partial fill is reported as a residual rather than a success.
  */
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { HttpResponse, http } from 'msw';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { STRATEGY_STORAGE_KEY } from '../panels/HomeControls';
 import { installFakeWallet, removeFakeWallet } from '../test/fakeWallet';
 import { server } from '../test/server';
+import { fmtDateLocal, fmtDateShort } from '../lib/fmt';
 import { renderWithClient } from '../test/utils';
+import { SPREAD_OPP_MARKET_ID, SPREAD_OPP_MATURITY } from '../test/fixtures';
 import { BorosPairTicket } from './BorosPairTicket';
 import { useTradeFlow, type BorosOpenPrefill } from './TradeFlow';
 
@@ -22,6 +24,12 @@ const BN = 158;
 const MATURITY = 1_800_000_000;
 
 const env = <T,>(data: T) => ({ ok: true, data, meta: { ts: Date.now() } });
+
+/** A chip in the Coin or Maturity row, by its leading text. */
+const chip = (group: 'Coin' | 'Maturity', text: string) =>
+  within(screen.getByRole('group', { name: group }))
+    .getAllByRole('button')
+    .find((b) => b.textContent?.startsWith(text)) as HTMLButtonElement;
 
 const marketRow = (over: Record<string, unknown> = {}) => ({
   marketId: HL,
@@ -88,8 +96,7 @@ const simLeg = (over: Record<string, unknown> = {}) => ({
 });
 
 const simulation = (over: Record<string, unknown> = {}) => ({
-  legA: simLeg(),
-  legB: simLeg({
+  legs: [simLeg(), simLeg({
     marketId: BN,
     marketName: 'Binance ETHUSDT 31 Aug 2026',
     venue: 'Binance',
@@ -106,8 +113,8 @@ const simulation = (over: Record<string, unknown> = {}) => ({
       clampedToClose: false,
       orderSide: 'long',
     },
-  }),
-  receiveLeg: 'A',
+  })],
+  receiveLeg: 0,
   estSpreadApr: 0.045,
   worstSpreadApr: 0.04,
   costToCrossSize: 8.2,
@@ -127,14 +134,13 @@ const partialExecute = () =>
   HttpResponse.json(
     env({
       result: {
-        legA: { marketId: HL, direction: 'short', filledSize: 60_000, shortfallSize: 40_000, execApr: 0.089, feeSize: 2, failure: null },
-        legB: { marketId: BN, direction: 'long', filledSize: 100_000, shortfallSize: 0, execApr: 0.042, feeSize: 4, failure: null },
+        legs: [{ marketId: HL, direction: 'short', filledSize: 60_000, shortfallSize: 40_000, execApr: 0.089, feeSize: 2, failure: null }, { marketId: BN, direction: 'long', filledSize: 100_000, shortfallSize: 0, execApr: 0.042, feeSize: 4, failure: null }],
         hedgedSize: 60_000,
         unhedgedSize: 40_000,
-        unhedgedLeg: 'B',
+        unhedgedLeg: 1,
         realisedSpreadApr: 0.044,
         partial: true,
-        bothLegsSubmitted: true,
+        allLegsSubmitted: true,
       },
       estimate: simulation(),
       warnings: [],
@@ -194,14 +200,13 @@ function handlers(opts: {
       return HttpResponse.json(
         env({
           result: {
-            legA: { marketId: HL, direction: 'short', filledSize: 100_000, shortfallSize: 0, execApr: 0.09, feeSize: 4, failure: null },
-            legB: { marketId: BN, direction: 'long', filledSize: 100_000, shortfallSize: 0, execApr: 0.042, feeSize: 4, failure: null },
+            legs: [{ marketId: HL, direction: 'short', filledSize: 100_000, shortfallSize: 0, execApr: 0.09, feeSize: 4, failure: null }, { marketId: BN, direction: 'long', filledSize: 100_000, shortfallSize: 0, execApr: 0.042, feeSize: 4, failure: null }],
             hedgedSize: 100_000,
             unhedgedSize: 0,
             unhedgedLeg: null,
             realisedSpreadApr: 0.045,
             partial: false,
-            bothLegsSubmitted: true,
+            allLegsSubmitted: true,
           },
           estimate: simulation(),
           warnings: [],
@@ -215,11 +220,11 @@ function handlers(opts: {
 async function fillTicket(user: ReturnType<typeof userEvent.setup>) {
   // The selects are disabled and empty until the context query lands.
   await waitFor(() =>
-    expect((screen.getByLabelText('Leg A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+    expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
   );
-  await user.selectOptions(screen.getByLabelText('Leg A'), String(HL));
-  await user.selectOptions(screen.getByLabelText('Leg B'), String(BN));
-  await user.type(screen.getByLabelText(/^Size per leg/), '100000');
+  await user.selectOptions(screen.getByLabelText('Market A'), String(HL));
+  await user.selectOptions(screen.getByLabelText('Market B'), String(BN));
+  await user.type(screen.getByLabelText(/^Size per market/), '100000');
 }
 
 beforeEach(() => {
@@ -273,7 +278,7 @@ describe('BorosPairTicket', () => {
 
     expect(await screen.findByRole('button', { name: 'Log in to trade 0x2222…2222' })).toBeInTheDocument();
     // The header chip says View only; the ticket does not repeat it.
-    expect(screen.queryByText('View only')).toBeNull();
+    expect(screen.queryByText('View-only')).toBeNull();
     expect(screen.queryByText('Logged in')).toBeNull();
     expect(screen.queryByText('0x1111…1111')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Connect wallet' })).toBeNull();
@@ -348,7 +353,7 @@ describe('BorosPairTicket', () => {
     renderWithClient(<BorosPairTicket />);
     // No browser wallet in this test, so the card says how to get one.
     expect(await screen.findByText('Install Rabby or MetaMask, then reload.')).toBeInTheDocument();
-    expect(screen.queryByLabelText('Leg A')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Market A')).not.toBeInTheDocument();
   });
 
   it('states each leg\'s side as a label — a spread has one long and one short', () => {
@@ -366,28 +371,22 @@ describe('BorosPairTicket', () => {
     });
   });
 
-  it('hides ineligible markets once a leg is picked, and says how many it dropped', async () => {
-    // Reverses the original §2 rule ("never hidden, disabled WITH the reason").
-    // With a leg chosen, most of the venue's markets are ineligible, and a
-    // dropdown of mostly-dead options is its own kind of hunting — so they are
-    // dropped and a caption carries the explanation §2 was protecting.
+  it('lists one option per market whatever its maturity, names its collateral, and drops a different collateral', async () => {
+    // §2: the markets come first — one option per venue market for the coin,
+    // whatever its maturity — and once a leg is picked the other lists only
+    // markets sharing its collateral.
     const user = userEvent.setup();
     server.use(...handlers());
     renderWithClient(<BorosPairTicket />);
     await waitFor(() =>
-      expect((screen.getByLabelText('Leg A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
     );
-    await user.selectOptions(screen.getByLabelText('Leg A'), String(HL));
+    await user.selectOptions(screen.getByLabelText('Market A'), String(HL));
+    expect(chip('Coin', 'ETH')).toHaveAttribute('aria-pressed', 'true');
 
-    const legB = screen.getByLabelText('Leg B') as HTMLSelectElement;
-    const byLabel = (needle: string) =>
-      [...legB.options].find((o) => o.textContent?.includes(needle));
-
-    // Neither the wrong maturity nor the wrong collateral is offered at all.
-    expect(byLabel('Bybit ETH 30 Sep 2026')).toBeUndefined();
-    expect(byLabel('OKX BTC 31 Aug 2026')).toBeUndefined();
-    // The eligible one is still there and selectable.
-    expect(byLabel('Binance ETHUSDT')!.disabled).toBe(false);
+    const labels = [...(screen.getByLabelText('Market B') as HTMLSelectElement).options].map((o) => o.textContent);
+    // Collateral named, no date — and a market at another maturity is still a market.
+    expect(labels).toEqual(['Select market', 'Binance ETHUSDT · USDT', 'Bybit ETH · USDT']);
   });
 
   it('leads with the estimated spread and shows the worst case beneath it', async () => {
@@ -396,7 +395,7 @@ describe('BorosPairTicket', () => {
     renderWithClient(<BorosPairTicket />);
     await fillTicket(user);
 
-    expect(await screen.findByText('Estimated spread')).toBeInTheDocument();
+    expect(await screen.findByText('Est. spread after settlement fees')).toBeInTheDocument();
     expect(screen.getByText('4.50%')).toBeInTheDocument(); // estimate — the lead
     // Both are net; the pre-cost 4.8% must appear nowhere. That the figures
     // ARE net is the property worth pinning — the caption saying so was
@@ -415,6 +414,38 @@ describe('BorosPairTicket', () => {
     expect(await screen.findByTitle(/caps the RATE, not the fill/i)).toBeInTheDocument();
   });
 
+  it('offers the SIZE the collateral funds, not the collateral: both legs out of one cross bucket', async () => {
+    // 500 USDT free; opening costs 0.03 per unit on HL and 0.02 on Binance.
+    // As a pair both come out of the one cross bucket: 500 / 0.05 = 10,000
+    // per leg. Alone, HL funds 500 / 0.03 ≈ 16,667.
+    const user = userEvent.setup();
+    server.use(
+      ...handlers({
+        ctx: {
+          markets: [
+            marketRow({ openCostPerSize: 0.03 }),
+            marketRow({ marketId: BN, name: 'Binance ETHUSDT 31 Aug 2026', venue: 'Binance', midApr: 0.045, openCostPerSize: 0.02 }),
+          ],
+          crossByToken: [{ tokenId: 3, available: 500 }],
+        },
+      }),
+    );
+    renderWithClient(<BorosPairTicket />);
+    await fillTicket(user);
+    const slider = await screen.findByRole('slider', { name: 'Share of max size' });
+    expect(slider.getAttribute('title')).toMatch(/^Max 10,000 USDT — /);
+    // The typed 100,000 is past the max, so the slider already sits at 100.
+    fireEvent.change(slider, { target: { value: '50' } });
+    expect((screen.getByLabelText(/^Size per market/) as HTMLInputElement).value).toBe('5000');
+    fireEvent.change(slider, { target: { value: '100' } });
+    expect((screen.getByLabelText(/^Size per market/) as HTMLInputElement).value).toBe('10000');
+
+    await user.click(screen.getByRole('radio', { name: 'Single' }));
+    await waitFor(() =>
+      expect(screen.getByRole('slider', { name: 'Share of max size' }).getAttribute('title')).toMatch(/^Max 16,666\.6/),
+    );
+  });
+
   it('Single mode sends one leg, borrowing an eligible partner for the pair shape', async () => {
     // The route refuses a request whose legs name the same market, and will
     // not walk either book for one — so a single-leg ticket borrows a real
@@ -428,14 +459,10 @@ describe('BorosPairTicket', () => {
 
     await user.click(screen.getByRole('radio', { name: 'Single' }));
     await waitFor(() => {
-      const last = bodies[bodies.length - 1] as {
-        onlyLeg?: string;
-        legA: { marketId: number };
-        legB: { marketId: number };
-      };
-      expect(last.onlyLeg).toBe('A');
+      const last = bodies[bodies.length - 1] as { onlyLeg?: number; legs: { marketId: number }[] };
+      expect(last.onlyLeg).toBe(0);
       // A real second market, never a duplicate of leg A.
-      expect(last.legB.marketId).not.toBe(last.legA.marketId);
+      expect(last.legs[1].marketId).not.toBe(last.legs[0].marketId);
     });
   });
 
@@ -468,8 +495,8 @@ describe('BorosPairTicket', () => {
     await waitFor(() => expect(bodies.length).toBeGreaterThan(0));
 
     // 1.64% cap ⇒ half is 0.82% ⇒ floored to 1 s.f. = 0.8% = 0.008 APR.
-    const last = bodies[bodies.length - 1] as { legA: { slippageApr: number } };
-    expect(last.legA.slippageApr).toBeCloseTo(0.008, 9);
+    const last = bodies[bodies.length - 1] as { legs: { slippageApr: number }[] };
+    expect(last.legs[0].slippageApr).toBeCloseTo(0.008, 9);
   });
 
   it('sends the tolerance as an APR fraction derived from a PERCENT, per leg', async () => {
@@ -482,22 +509,22 @@ describe('BorosPairTicket', () => {
 
     // The seed is half each market's max rate deviation; this fixture carries
     // no cap, so it falls back to 0.25% → 0.0025 APR on both legs.
-    const first = bodies[bodies.length - 1] as { legA: { slippageApr: number }; legB: { slippageApr: number } };
-    expect(first.legA.slippageApr).toBeCloseTo(0.0025, 9);
-    expect(first.legB.slippageApr).toBeCloseTo(0.0025, 9);
+    const first = bodies[bodies.length - 1] as { legs: { slippageApr: number }[] };
+    expect(first.legs[0].slippageApr).toBeCloseTo(0.0025, 9);
+    expect(first.legs[1].slippageApr).toBeCloseTo(0.0025, 9);
 
     // Per-leg override: leg A alone widens.
     // The tolerance controls sit behind the "Max:" disclosure now.
-    await user.click(screen.getByTitle(/Change the tolerance/));
-    await user.click(screen.getByRole('button', { name: 'set each leg separately' }));
-    const slipA = screen.getByLabelText('Leg A %');
+    await user.click(screen.getByTitle(/Max slippage per market|Change max slippage/));
+    await user.click(screen.getByRole('button', { name: 'Set each market separately' }));
+    const slipA = screen.getByLabelText('Market A %');
     await user.clear(slipA);
     await user.type(slipA, '0.8');
 
     await waitFor(() => {
-      const last = bodies[bodies.length - 1] as { legA: { slippageApr: number }; legB: { slippageApr: number } };
-      expect(last.legA.slippageApr).toBeCloseTo(0.008, 9);
-      expect(last.legB.slippageApr).toBeCloseTo(0.0025, 9);
+      const last = bodies[bodies.length - 1] as { legs: { slippageApr: number }[] };
+      expect(last.legs[0].slippageApr).toBeCloseTo(0.008, 9);
+      expect(last.legs[1].slippageApr).toBeCloseTo(0.0025, 9);
     });
   });
 
@@ -506,7 +533,7 @@ describe('BorosPairTicket', () => {
     server.use(
       ...handlers({
         sim: {
-          legA: simLeg({
+          legs: [simLeg({
             sizing: {
               currentSize: 150_000,
               deltaSize: -100_000,
@@ -516,7 +543,7 @@ describe('BorosPairTicket', () => {
               clampedToClose: false,
               orderSide: 'short',
             },
-          }),
+          }), simulation().legs[1]],
         },
       }),
     );
@@ -527,9 +554,9 @@ describe('BorosPairTicket', () => {
     // it: the heading and the three-column grid are gone, so what is pinned is
     // that each market's ENDING position is on screen and that the netting
     // rule is still stated somewhere the user can reach it.
-    expect((await screen.findAllByTitle(/whole exposure there/i)).length).toBe(2);
+    expect((await screen.findAllByTitle(/whole position there/i)).length).toBe(2);
     expect(screen.getAllByText(/→/).length).toBeGreaterThan(0);
-    const netted = (await screen.findAllByTitle(/whole exposure there/i))[0];
+    const netted = (await screen.findAllByTitle(/whole position there/i))[0];
     expect(netted).toHaveTextContent(/150,000/);
     expect(netted).toHaveTextContent(/50,000/);
   });
@@ -540,11 +567,11 @@ describe('BorosPairTicket', () => {
       ...handlers({
         gate: {
           requiresAcknowledgement: true,
-          opposingLegs: ['A'],
+          opposingLegs: [0],
           blockers: [{ code: 'flip-unacknowledged', message: 'Tick the acknowledgement.' }],
         },
         sim: {
-          legA: simLeg({
+          legs: [simLeg({
             sizing: {
               currentSize: 40_000,
               deltaSize: -100_000,
@@ -554,7 +581,7 @@ describe('BorosPairTicket', () => {
               clampedToClose: false,
               orderSide: 'short',
             },
-          }),
+          }), simulation().legs[1]],
         },
       }),
     );
@@ -572,7 +599,7 @@ describe('BorosPairTicket', () => {
     expect(box).toBeChecked();
 
     // Changing the size changes WHAT is being acknowledged — it must not carry.
-    await user.type(screen.getByLabelText(/^Size per leg/), '0');
+    await user.type(screen.getByLabelText(/^Size per market/), '0');
     await waitFor(() => expect(screen.getByRole('checkbox', { name: /I understand/ })).not.toBeChecked());
   });
 
@@ -586,15 +613,50 @@ describe('BorosPairTicket', () => {
     expect(confirm).toBeInTheDocument();
     // The button states the COUNT ("2 Boros market orders"); the market cards
     // name the two markets, so the selects carry them by accessible name.
-    expect(screen.getByLabelText('Leg A')).toHaveDisplayValue('Hyperliquid ETH 31 Aug 2026');
-    expect(screen.getByLabelText('Leg B')).toHaveDisplayValue('Binance ETHUSDT 31 Aug 2026');
+    expect(screen.getByLabelText('Market A')).toHaveDisplayValue('Hyperliquid ETH · USDT');
+    expect(screen.getByLabelText('Market B')).toHaveDisplayValue('Binance ETHUSDT · USDT');
     // Atomic acceptance is the promise; a full fill is NOT. Both halves must
     // still be stated together — overselling the batch is the failure mode —
     // so the hover is asserted to carry BOTH clauses, not just the reassuring
     // one. It now lives on the confirm control itself.
     const atomicity = confirm.getAttribute("title") ?? "";
-    expect(atomicity).toMatch(/One atomic batch/i);
+    expect(atomicity).toMatch(/Sent together/i);
     expect(atomicity).toMatch(/can still fill short/i);
+  });
+
+  it('blocks a size the books cannot fill whole, and offers the largest that does', async () => {
+    // Orders are fill-or-kill: no part fill, so no "would be left unhedged".
+    const user = userEvent.setup();
+    const sizes: unknown[] = [];
+    server.use(
+      ...handlers({
+        sim: { hedgedSize: 60_000, unhedgedSize: 40_000 },
+        gate: {
+          blockers: [
+            {
+              code: 'insufficient-depth',
+              leg: 1,
+              message: 'Binance ETHUSDT 31 Aug 2026: not enough liquidity to fill this size whole.',
+              maxSize: 60_123.456,
+            },
+          ],
+        },
+        onSimulate: (body) => sizes.push((body.legs as { size: number }[])[0].size),
+      }),
+    );
+    renderWithClient(<BorosPairTicket />);
+    await fillTicket(user);
+
+    // The button says why, disabled, as the Boros app does; the box under
+    // the estimate keeps only the size that fills.
+    expect(await screen.findByRole('button', { name: 'Insufficient liquidity' })).toBeDisabled();
+    expect(screen.getByText('Max fillable size:')).toBeInTheDocument();
+    expect(screen.queryByText(/not enough liquidity to fill this size whole/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/would be left unhedged/)).not.toBeInTheDocument();
+    // Rounded DOWN, never up past what fills.
+    await user.click(screen.getByRole('button', { name: '60,120 USDT' }));
+    expect(screen.getByLabelText(/^Size per market/)).toHaveValue('60120');
+    await waitFor(() => expect(sizes).toContain(60_120));
   });
 
   it('renders ETH-collateral sizes at real precision, never rounded to 0', async () => {
@@ -607,7 +669,7 @@ describe('BorosPairTicket', () => {
         sim: {
           collateral: 'ETH',
           collateralPriceUsd: 3_000,
-          legA: simLeg({
+          legs: [simLeg({
             estFillSize: 0.01,
             marginRequired: 0.00042,
             sizing: {
@@ -619,8 +681,7 @@ describe('BorosPairTicket', () => {
               clampedToClose: false,
               orderSide: 'short',
             },
-          }),
-          legB: simLeg({
+          }), simLeg({
             marketId: BN,
             direction: 'long',
             estFillSize: 0.01,
@@ -634,7 +695,7 @@ describe('BorosPairTicket', () => {
               clampedToClose: false,
               orderSide: 'long',
             },
-          }),
+          })],
           marginRequiredTotal: 0.00073,
           hedgedSize: 0.01,
         },
@@ -643,10 +704,9 @@ describe('BorosPairTicket', () => {
     renderWithClient(<BorosPairTicket />);
     await fillTicket(user);
 
-    await screen.findByText('Estimated spread');
-    // The COMBINED margin survives at ETH scale. The per-leg margins are no
-    // longer shown — only the combined figure has to clear the account — so
-    // the total is what this now pins.
+    await screen.findByText('Est. spread after settlement fees');
+    // The COMBINED margin survives at ETH scale; the per-leg margins are its
+    // hover.
     expect(screen.getByText(/0\.00073/)).toBeInTheDocument();
     // The position lines keep their MAGNITUDE at this scale — direction is
     // carried by colour now, so the sign is gone but "0.01" must not round
@@ -667,7 +727,7 @@ describe('BorosPairTicket', () => {
         sim: {
           collateral: 'ETH',
           collateralPriceUsd: 3_000,
-          legA: simLeg({
+          legs: [simLeg({
             sizing: {
               currentSize: 0,
               deltaSize: -4_100,
@@ -677,8 +737,7 @@ describe('BorosPairTicket', () => {
               clampedToClose: false,
               orderSide: 'short',
             },
-          }),
-          legB: simLeg({
+          }), simLeg({
             marketId: BN,
             marketName: 'Binance ETHUSDT 31 Aug 2026',
             venue: 'Binance',
@@ -692,7 +751,7 @@ describe('BorosPairTicket', () => {
               clampedToClose: false,
               orderSide: 'long',
             },
-          }),
+          })],
           hedgedSize: 4_100,
         },
       }),
@@ -700,7 +759,7 @@ describe('BorosPairTicket', () => {
     const { container } = renderWithClient(<BorosPairTicket />);
     await fillTicket(user);
 
-    await screen.findByText('Estimated spread');
+    await screen.findByText('Est. spread after settlement fees');
     expect(screen.getAllByText(/4,100/).length).toBeGreaterThan(0);
     expect(container.textContent).not.toContain('4100');
     expect(container.textContent).not.toContain('4.1k');
@@ -713,7 +772,7 @@ describe('BorosPairTicket', () => {
         sim: {
           collateral: 'ETH',
           collateralPriceUsd: 3_000,
-          legA: simLeg({
+          legs: [simLeg({
             sizing: {
               currentSize: 0,
               deltaSize: -12_345_678.9,
@@ -723,8 +782,7 @@ describe('BorosPairTicket', () => {
               clampedToClose: false,
               orderSide: 'short',
             },
-          }),
-          legB: simLeg({
+          }), simLeg({
             marketId: BN,
             marketName: 'Binance ETHUSDT 31 Aug 2026',
             venue: 'Binance',
@@ -738,7 +796,7 @@ describe('BorosPairTicket', () => {
               clampedToClose: false,
               orderSide: 'long',
             },
-          }),
+          })],
           hedgedSize: 12_345_678.9,
         },
       }),
@@ -746,7 +804,7 @@ describe('BorosPairTicket', () => {
     const { container } = renderWithClient(<BorosPairTicket />);
     await fillTicket(user);
 
-    await screen.findByText('Estimated spread');
+    await screen.findByText('Est. spread after settlement fees');
     expect(screen.getAllByText(/12,345,678\.9/).length).toBeGreaterThan(0);
     expect(container.textContent).not.toMatch(/e\+/i);
     expect(container.textContent).not.toContain('12345678.9');
@@ -764,7 +822,7 @@ describe('BorosPairTicket', () => {
           HttpResponse.json(
             env({
               result: {
-                legA: {
+                legs: [{
                   marketId: HL,
                   direction: 'short',
                   filledSize: 0,
@@ -772,8 +830,7 @@ describe('BorosPairTicket', () => {
                   execApr: null,
                   feeSize: null,
                   failure: { code: 'rejected', message: 'MarketNotEntered(155)' },
-                },
-                legB: {
+                }, {
                   marketId: BN,
                   direction: 'long',
                   filledSize: 0,
@@ -781,13 +838,13 @@ describe('BorosPairTicket', () => {
                   execApr: null,
                   feeSize: null,
                   failure: { code: 'rejected', message: 'MarketNotEntered(158)' },
-                },
+                }],
                 hedgedSize: 0,
                 unhedgedSize: 0,
                 unhedgedLeg: null,
                 realisedSpreadApr: null,
                 partial: true,
-                bothLegsSubmitted: true,
+                allLegsSubmitted: true,
               },
               estimate: simulation(),
               warnings: [],
@@ -804,7 +861,7 @@ describe('BorosPairTicket', () => {
     await waitFor(() => expect(screen.queryByRole('status')).toBeInTheDocument(), { timeout: 3_000 });
 
     const report = within(screen.getByRole('status'));
-    expect(report.getAllByText('rejected').length).toBe(2);
+    expect(report.getAllByText('Rejected').length).toBe(2);
     // The actual venue error, verbatim — that is the whole diagnostic.
     expect(report.getAllByText('MarketNotEntered(155)').length).toBe(1);
     expect(report.getAllByText(/its own message is below/i).length).toBe(2);
@@ -827,14 +884,13 @@ describe('BorosPairTicket', () => {
           HttpResponse.json(
             env({
               result: {
-                legA: failed(HL, 'short'),
-                legB: failed(BN, 'long'),
+                legs: [failed(HL, 'short'), failed(BN, 'long')],
                 hedgedSize: 0,
                 unhedgedSize: 0,
                 unhedgedLeg: null,
                 realisedSpreadApr: null,
                 partial: true,
-                bothLegsSubmitted: true,
+                allLegsSubmitted: true,
               },
               estimate: simulation(),
               warnings: [],
@@ -851,8 +907,8 @@ describe('BorosPairTicket', () => {
     await waitFor(() => expect(screen.queryByRole('status')).toBeInTheDocument(), { timeout: 3_000 });
 
     const report = within(screen.getByRole('status'));
-    expect(report.getAllByText('no prepaid gas').length).toBe(2);
-    expect(report.getAllByText(/separate from your trading collateral/i).length).toBe(2);
+    expect(report.getAllByText('No prepaid gas').length).toBe(2);
+    expect(report.getAllByText(/kept apart from collateral/i).length).toBe(2);
   });
 
   it('renders nothing about gas when the balance covers the order', async () => {
@@ -862,7 +918,7 @@ describe('BorosPairTicket', () => {
     await fillTicket(user);
 
     // Pair ticket: the fee covers both legs, and the label says so.
-    await screen.findByText('Trade fee · 2 legs');
+    await screen.findByText('Trade fee · 2 markets');
     expect(screen.queryByText(/prepaid gas/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Top up gas/i })).not.toBeInTheDocument();
   });
@@ -909,9 +965,8 @@ describe('BorosPairTicket', () => {
     expect(screen.getByRole('button', { name: /Confirm/i })).toBeEnabled();
   });
 
-  it('still offers a manual top-up on a low balance, at an amount the user can edit', async () => {
+  it('offers no manual top-up on a low balance: the order tops itself up', async () => {
     const user = userEvent.setup();
-    const bodies: Record<string, unknown>[] = [];
     server.use(
       ...handlers({
         gasBalanceUsd: 0.05,
@@ -921,33 +976,14 @@ describe('BorosPairTicket', () => {
           ],
         },
       }),
-      http.post('/api/boros/pair/top-up-gas', async ({ request }) => {
-        bodies.push((await request.json()) as Record<string, unknown>);
-        return HttpResponse.json(env({ balanceUsd: 20.05 }));
-      }),
     );
     renderWithClient(<BorosPairTicket />);
     await fillTicket(user);
 
-    const field = (await screen.findByLabelText(/Top up gas by hand \(USD\)/i)) as HTMLInputElement;
-    expect(field.value).toBe('5');
-    const button = screen.getByRole('button', { name: /Top up gas/i });
-
-    await user.clear(field);
-    await user.type(field, '1');
-    expect(button).toBeDisabled();
-    expect(screen.getByText('Minimum is 2')).toBeInTheDocument();
-    await user.clear(field);
-    await user.type(field, '500');
-    expect(button).toBeDisabled();
-    expect(screen.getByText('Maximum is 100')).toBeInTheDocument();
-
-    await user.clear(field);
-    await user.type(field, '20');
-    // A hold, not a click: it moves margin.
-    await user.pointer({ keys: '[MouseLeft>]', target: button });
-    await waitFor(() => expect(bodies.length).toBe(1), { timeout: 3_000 });
-    expect(bodies[0]).toMatchObject({ amountUsd: 20, address: ADDRESS, clientOrderId: expect.stringMatching(/^gas-/) });
+    expect(await screen.findByText(/tops it up as it sends/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Top up gas/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Top up gas/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /Confirm/i })).toBeEnabled();
   });
 
   it('says reduce-only is enforced by sizing, not by the venue', async () => {
@@ -955,13 +991,13 @@ describe('BorosPairTicket', () => {
     server.use(...handlers());
     renderWithClient(<BorosPairTicket />);
     await waitFor(() =>
-      expect((screen.getByLabelText('Leg A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
     );
     // The option's accessible name carries its "reduce-only" sub-label.
     await user.click(screen.getByRole('checkbox', { name: 'Reduce-only' }));
     // Whose guarantee "reduce-only" is still qualified — on the badge that
     // makes the claim, instead of a paragraph shown every time Close is picked.
-    expect(screen.getByTitle(/Boros has no reduce-only order type/i)).toBeInTheDocument();
+    expect(screen.getByTitle(/Boros has no reduce-only order/i)).toBeInTheDocument();
   });
 
   it('surfaces a server blocker with its shortfall framed as a top-up', async () => {
@@ -988,44 +1024,7 @@ describe('BorosPairTicket', () => {
     expect(screen.queryByText(/that is the top-up/i)).not.toBeInTheDocument();
   });
 
-  it('sends a usable cancel-and-close request — id present, no address', async () => {
-    // It previously posted an empty body to a route requiring clientOrderId, so
-    // the §6A remediation button always 400'd and was unreachable.
-    const user = userEvent.setup();
-    let body: Record<string, unknown> | null = null;
-    server.use(
-      ...handlers({
-        gate: {
-          blockers: [
-            {
-              code: 'isolated-must-switch',
-              leg: 'A',
-              marketId: HL,
-              message: 'Hyperliquid ETH 31 Aug 2026 is on isolated margin. Switch it to cross margin.',
-            },
-          ],
-        },
-      }),
-      http.post(`/api/boros/pair/market/${HL}/cancel-and-close`, async ({ request }) => {
-        body = (await request.json()) as Record<string, unknown>;
-        return HttpResponse.json(env({ marketId: HL, cancelled: true, closed: true }));
-      }),
-    );
-    renderWithClient(<BorosPairTicket />);
-    await fillTicket(user);
-
-    // A hold, not a click: this flattens a whole market position.
-    const remedy = await screen.findByRole('button', { name: /Cancel orders & close position/i });
-    await user.pointer({ keys: '[MouseLeft>]', target: remedy });
-    await waitFor(() => expect(body).not.toBeNull(), { timeout: 3_000 });
-
-    const sent = body as unknown as { clientOrderId?: string; address?: string };
-    expect(sent.clientOrderId).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
-    // The account is the server's to decide — this route sizes the close from it.
-    expect(sent.address).toBeUndefined();
-  });
-
-  it('offers the §6A remediation on an isolated leg', async () => {
+  it('sends an isolated leg to Boros — no close button this app could never honour', async () => {
     const user = userEvent.setup();
     server.use(
       ...handlers({
@@ -1033,7 +1032,7 @@ describe('BorosPairTicket', () => {
           blockers: [
             {
               code: 'isolated-must-switch',
-              leg: 'A',
+              leg: 0,
               marketId: HL,
               message:
                 'Hyperliquid ETH 31 Aug 2026 is on isolated margin with an open position/order. Switch it to cross margin to trade this pair.',
@@ -1046,9 +1045,13 @@ describe('BorosPairTicket', () => {
     await fillTicket(user);
 
     expect(await screen.findByText(/Switch it to cross margin/i)).toBeInTheDocument();
-    expect(
-      screen.getByRole('button', { name: /Cancel orders & close position/i }),
-    ).toBeInTheDocument();
+    // The close route refuses an isolated position, so the remedy is a link
+    // to the market on Boros — the old hold button could only ever fail.
+    expect(screen.getByRole('link', { name: 'on Boros' })).toHaveAttribute(
+      'href',
+      `https://boros.pendle.finance/markets/${HL}`,
+    );
+    expect(screen.queryByRole('button', { name: /Cancel orders & close position/i })).not.toBeInTheDocument();
   });
 
   it('reports a partial fill as a residual with three follow-up actions', async () => {
@@ -1059,7 +1062,7 @@ describe('BorosPairTicket', () => {
           HttpResponse.json(
             env({
               result: {
-                legA: {
+                legs: [{
                   marketId: HL,
                   direction: 'short',
                   filledSize: 60_000,
@@ -1067,14 +1070,13 @@ describe('BorosPairTicket', () => {
                   execApr: 0.089,
                   feeSize: 2,
                   failure: { code: 'insufficient-depth', message: 'thin' },
-                },
-                legB: { marketId: BN, direction: 'long', filledSize: 100_000, shortfallSize: 0, execApr: 0.042, feeSize: 4, failure: null },
+                }, { marketId: BN, direction: 'long', filledSize: 100_000, shortfallSize: 0, execApr: 0.042, feeSize: 4, failure: null }],
                 hedgedSize: 60_000,
                 unhedgedSize: 40_000,
-                unhedgedLeg: 'B',
+                unhedgedLeg: 1,
                 realisedSpreadApr: 0.044,
                 partial: true,
-                bothLegsSubmitted: true,
+                allLegsSubmitted: true,
               },
               estimate: simulation(),
               warnings: [],
@@ -1092,9 +1094,12 @@ describe('BorosPairTicket', () => {
     await waitFor(() => expect(screen.queryByRole('status')).toBeInTheDocument(), { timeout: 3_000 });
 
     const report = within(screen.getByRole('status'));
-    expect(report.getByText('partially filled')).toBeInTheDocument();
-    expect(report.getByText(/40,000 USDT on leg B is unhedged/i)).toBeInTheDocument();
+    expect(report.getByText('Partly filled')).toBeInTheDocument();
+    expect(report.getByText(/40,000 USDT on market B is unhedged/i)).toBeInTheDocument();
     expect(report.getByText(/not enough depth/i)).toBeInTheDocument();
+    expect(report.getByText(/^Binance ETHUSDT 31 Aug 2026 · /)).toBeInTheDocument();
+    expect(report.queryByText(/^Leg [AB] · /)).not.toBeInTheDocument();
+    expect(report.queryByText('Fee')).not.toBeInTheDocument();
     for (const label of ['Complete now at market', 'Retry', 'Leave it']) {
       expect(report.getByRole('button', { name: label })).toBeInTheDocument();
     }
@@ -1108,7 +1113,7 @@ describe('BorosPairTicket', () => {
     server.use(
       ...handlers({
         sim: {
-          legB: simLeg({
+          legs: [simulation().legs[0], simLeg({
             marketId: BN,
             marketName: 'Binance ETHUSDT 31 Aug 2026',
             venue: 'Binance',
@@ -1117,7 +1122,7 @@ describe('BorosPairTicket', () => {
             worstApr: null,
             marginRequired: null,
             sizing: { currentSize: 100_000, deltaSize: 0, resultingSize: 100_000, opposing: false, flips: false, clampedToClose: false, orderSide: 'long' },
-          }),
+          })],
           estSpreadApr: null,
           worstSpreadApr: null,
           slippageApr: null,
@@ -1128,8 +1133,8 @@ describe('BorosPairTicket', () => {
     await fillTicket(user);
 
     expect(await screen.findByText('Estimated rate')).toBeInTheDocument();
-    expect(screen.queryByText('Estimated spread')).not.toBeInTheDocument();
-    expect(screen.queryByText('Trade fee · 2 legs')).not.toBeInTheDocument();
+    expect(screen.queryByText('Est. spread after settlement fees')).not.toBeInTheDocument();
+    expect(screen.queryByText('Trade fee · 2 markets')).not.toBeInTheDocument();
   });
 
   it('a pair that came back with NO imbalance offers Retry, never Complete', async () => {
@@ -1152,14 +1157,13 @@ describe('BorosPairTicket', () => {
           HttpResponse.json(
             env({
               result: {
-                legA: bothFailed(HL, 'short'),
-                legB: bothFailed(BN, 'long'),
+                legs: [bothFailed(HL, 'short'), bothFailed(BN, 'long')],
                 hedgedSize: 0,
                 unhedgedSize: 0,
                 unhedgedLeg: null,
                 realisedSpreadApr: null,
                 partial: true,
-                bothLegsSubmitted: true,
+                allLegsSubmitted: true,
               },
               estimate: simulation(),
               warnings: [],
@@ -1197,16 +1201,16 @@ describe('BorosPairTicket', () => {
     // Leg B carries the surplus, so leg A is the one still short — arming both
     // at 40k (the old behaviour) would have grown the book at the same
     // imbalance and doubled the exposure.
-    expect(screen.getByLabelText(/^Size per leg/)).toHaveValue('40000');
-    expect(screen.getByText(/Completing leg A only/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /complete leg A/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Size per market/)).toHaveValue('40000');
+    expect(screen.getByText(/Completing market A only/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /complete market A/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /2 Boros market orders/i })).not.toBeInTheDocument();
 
     // …and the request says so, so the server trades one leg.
     await waitFor(() => {
-      const last = bodies[bodies.length - 1] as { onlyLeg?: string; size: number };
-      expect(last.onlyLeg).toBe('A');
-      expect(last.size).toBe(40_000);
+      const last = bodies[bodies.length - 1] as { onlyLeg?: number; legs: { size: number }[] };
+      expect(last.onlyLeg).toBe(0);
+      expect(last.legs[0].size).toBe(40_000);
     });
   });
 
@@ -1226,8 +1230,8 @@ describe('BorosPairTicket', () => {
     // Leg A fell 40k short and leg B filled in FULL — re-arming BOTH legs at
     // 40k would trade 40k on top of leg B's finished fill. Only the short leg
     // re-arms, as a single-leg completion.
-    expect(screen.getByLabelText(/^Size per leg/)).toHaveValue('40000');
-    expect(screen.getByText(/Completing leg A only/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Size per market/)).toHaveValue('40000');
+    expect(screen.getByText(/Completing market A only/i)).toBeInTheDocument();
   });
 
   it('retries BOTH legs at the smaller shortfall when both fell short', async () => {
@@ -1236,14 +1240,13 @@ describe('BorosPairTicket', () => {
       HttpResponse.json(
         env({
           result: {
-            legA: { marketId: HL, direction: 'short', filledSize: 60_000, shortfallSize: 40_000, execApr: 0.089, feeSize: 2, failure: null },
-            legB: { marketId: BN, direction: 'long', filledSize: 75_000, shortfallSize: 25_000, execApr: 0.042, feeSize: 3, failure: null },
+            legs: [{ marketId: HL, direction: 'short', filledSize: 60_000, shortfallSize: 40_000, execApr: 0.089, feeSize: 2, failure: null }, { marketId: BN, direction: 'long', filledSize: 75_000, shortfallSize: 25_000, execApr: 0.042, feeSize: 3, failure: null }],
             hedgedSize: 60_000,
             unhedgedSize: 15_000,
-            unhedgedLeg: 'B',
+            unhedgedLeg: 1,
             realisedSpreadApr: 0.044,
             partial: true,
-            bothLegsSubmitted: true,
+            allLegsSubmitted: true,
           },
           estimate: simulation(),
           warnings: [],
@@ -1262,7 +1265,7 @@ describe('BorosPairTicket', () => {
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     // One shared size must not overshoot EITHER leg's own gap, so the smaller
     // shortfall re-arms both; the leftover imbalance is what Complete is for.
-    expect(screen.getByLabelText(/^Size per leg/)).toHaveValue('25000');
+    expect(screen.getByLabelText(/^Size per market/)).toHaveValue('25000');
     expect(screen.queryByText(/Completing leg/i)).not.toBeInTheDocument();
   });
 
@@ -1306,10 +1309,10 @@ describe('BorosPairTicket', () => {
     await user.pointer({ keys: '[MouseLeft>]', target: confirm });
     await waitFor(() => expect(sent.length).toBe(1), { timeout: 3_000 });
 
-    const body = sent[0] as { clientOrderIdA: string; clientOrderIdB: string };
-    expect(body.clientOrderIdA).toBeTruthy();
-    expect(body.clientOrderIdB).toBeTruthy();
-    expect(body.clientOrderIdA).not.toBe(body.clientOrderIdB);
+    const body = sent[0] as { legs: { clientOrderId?: string }[] };
+    expect(body.legs[0].clientOrderId).toBeTruthy();
+    expect(body.legs[1].clientOrderId).toBeTruthy();
+    expect(body.legs[0].clientOrderId).not.toBe(body.legs[1].clientOrderId);
   });
 });
 
@@ -1337,10 +1340,10 @@ describe('BorosPairTicket — market list', () => {
     renderWithClient(<BorosPairTicket />);
 
     await waitFor(() =>
-      expect((screen.getByLabelText('Leg A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
     );
     expect(
-      within(screen.getByLabelText('Leg A')).getByRole('option', { name: 'Hyperliquid SOL 31 Aug 2026' }),
+      within(screen.getByLabelText('Market A')).getByRole('option', { name: 'Hyperliquid SOL · SOL' }),
     ).toBeInTheDocument();
   });
 });
@@ -1353,12 +1356,12 @@ describe('BorosPairTicket — the size unit', () => {
     const user = userEvent.setup();
     renderWithClient(<BorosPairTicket />);
     await waitFor(() =>
-      expect((screen.getByLabelText('Leg A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
     );
-    expect(screen.getByText(/^Size per leg$/)).toBeInTheDocument();
+    expect(screen.getByText(/^Size per market$/)).toBeInTheDocument();
 
-    await user.selectOptions(screen.getByLabelText('Leg A'), String(HL));
-    expect(screen.getByLabelText('Size per leg (USDT)')).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Market A'), String(HL));
+    expect(screen.getByLabelText('Size per market (USDT)')).toBeInTheDocument();
     expect(screen.queryByText(/\(collateral\)/)).not.toBeInTheDocument();
   });
 
@@ -1367,10 +1370,10 @@ describe('BorosPairTicket — the size unit', () => {
     const user = userEvent.setup();
     renderWithClient(<BorosPairTicket />);
     await waitFor(() =>
-      expect((screen.getByLabelText('Leg A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
     );
-    await user.selectOptions(screen.getByLabelText('Leg A'), '400');
-    expect(screen.getByLabelText('Size per leg (BTC)')).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Market A'), '400');
+    expect(screen.getByLabelText('Size per market (BTC)')).toBeInTheDocument();
   });
 });
 
@@ -1432,8 +1435,8 @@ describe('BorosPairTicket — the cue prefill lands both legs on ONE maturity', 
 
     // Both legs on 902/903 (Sep). Before the fix leg B armed 901 (Dec) and the
     // ticket reported "different maturity" about a pair nobody chose.
-    await waitFor(() => expect(screen.getByLabelText('Leg A')).toHaveValue('903'));
-    expect(screen.getByLabelText('Leg B')).toHaveValue('902');
+    await waitFor(() => expect(screen.getByLabelText('Market A')).toHaveValue('903'));
+    expect(screen.getByLabelText('Market B')).toHaveValue('902');
     expect(screen.queryByText(/different maturity/)).not.toBeInTheDocument();
   });
 
@@ -1458,8 +1461,198 @@ describe('BorosPairTicket — the cue prefill lands both legs on ONE maturity', 
     );
     await user.click(screen.getByRole('button', { name: 'fire' }));
 
-    await waitFor(() => expect(screen.getByLabelText('Leg A')).toHaveValue(''));
-    expect(screen.getByLabelText('Leg B')).toHaveValue('');
+    await waitFor(() => expect(screen.getByLabelText('Market A')).toHaveValue(''));
+    expect(screen.getByLabelText('Market B')).toHaveValue('');
+  });
+});
+
+describe('BorosPairTicket — a leg the venue already holds at another date', () => {
+  const EARLY = MATURITY - 30 * 86_400;
+  const held = 'Hyperliquid SHORT holds 10 ETH at 30 Oct.';
+  const prefill = (room: number): Omit<BorosOpenPrefill, 'nonce'> => ({
+    base: 'ETH',
+    longVenue: null,
+    shortVenue: 'Hyperliquid',
+    maturity: MATURITY,
+    size: 4000,
+    overlaps: [{ venue: 'HYPERLIQUID', side: 'SHORT', held, room, roomBase: room / 1000, legs: [{ size: 10_000, sizeBase: 10, maturity: EARLY }] }],
+  });
+  const oneVenue = () =>
+    handlers({ ctx: context({ markets: [marketRow({ marketId: 902, name: 'Hyperliquid ETH Sep', venue: 'Hyperliquid' })] }) });
+
+  it('says how much the open covers twice, and until when, at the size typed', async () => {
+    server.use(...oneVenue());
+    const user = userEvent.setup();
+    renderWithClient(<BorosPrefillHarness prefill={prefill(0)} />);
+    await user.click(screen.getByRole('button', { name: 'fire' }));
+    const until = fmtDateShort(EARLY);
+    expect(await screen.findByText(`${held} This open covers $4,000 twice until ${until}.`)).toBeInTheDocument();
+    const box = screen.getByRole('textbox', { name: /size/i });
+    await user.clear(box);
+    await user.type(box, '2500');
+    expect(await screen.findByText(`${held} This open covers $2,500 twice until ${until}.`)).toBeInTheDocument();
+  });
+
+  it('says nothing while the open fits in what the perp still lacks', async () => {
+    server.use(...oneVenue());
+    const user = userEvent.setup();
+    renderWithClient(<BorosPrefillHarness prefill={prefill(4000)} />);
+    await user.click(screen.getByRole('button', { name: 'fire' }));
+    const box = screen.getByRole('textbox', { name: /size/i });
+    await waitFor(() => expect(box).toHaveValue('4000'));
+    expect(screen.queryByText(/twice until/)).not.toBeInTheDocument();
+    await user.clear(box);
+    await user.type(box, '5000');
+    expect(await screen.findByText(`${held} This open covers $1,000 twice until ${fmtDateShort(EARLY)}.`)).toBeInTheDocument();
+  });
+});
+
+describe('BorosPairTicket — coin, then markets, then a maturity they share', () => {
+  // ED-6567: the cue pre-fills a maturity but must not lock it. The Maturity
+  // chips move BOTH legs to their own markets at the new date, so the user
+  // never has to unselect the legs to change it.
+  const SEP = MATURITY;
+  const DEC = MATURITY + 90 * 86_400;
+
+  it('moves both legs to their venues\' Dec markets when the maturity changes', async () => {
+    server.use(
+      ...handlers({
+        ctx: context({
+          markets: [
+            marketRow({ marketId: 920, name: 'Gate ETH Sep', venue: 'Gate', maturity: SEP }),
+            marketRow({ marketId: 921, name: 'Gate ETH Dec', venue: 'Gate', maturity: DEC }),
+            marketRow({ marketId: 922, name: 'Hyperliquid ETH Sep', venue: 'Hyperliquid', maturity: SEP }),
+            marketRow({ marketId: 923, name: 'Hyperliquid ETH Dec', venue: 'Hyperliquid', maturity: DEC }),
+          ],
+        }),
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithClient(
+      <BorosPrefillHarness prefill={{ base: 'ETH', longVenue: 'Gate', shortVenue: 'Hyperliquid', size: 1000 }} />,
+    );
+    await user.click(screen.getByRole('button', { name: 'fire' }));
+
+    // The cue lands both legs on the shared Sep maturity, and the picker says so.
+    await waitFor(() => expect(screen.getByLabelText('Market A')).toHaveValue('920'));
+    expect(screen.getByLabelText('Market B')).toHaveValue('922');
+    expect(chip('Maturity', fmtDateLocal(SEP))).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(chip('Maturity', fmtDateLocal(DEC)));
+    await waitFor(() => expect(screen.getByLabelText('Market A')).toHaveValue('921'));
+    expect(screen.getByLabelText('Market B')).toHaveValue('923');
+  });
+
+  it('settles both legs on a maturity the two markets share when a market is picked', async () => {
+    // Gate lists Sep and Dec, Lighter only Dec: picking Lighter for leg B moves
+    // leg A to Gate's Dec, and the chips offer only Dec.
+    server.use(
+      ...handlers({
+        ctx: context({
+          markets: [
+            marketRow({ marketId: 960, name: 'Gate ETH Sep', venue: 'Gate', maturity: SEP }),
+            marketRow({ marketId: 961, name: 'Gate ETH Dec', venue: 'Gate', maturity: DEC }),
+            marketRow({ marketId: 962, name: 'Lighter ETH Dec', venue: 'Lighter', maturity: DEC }),
+          ],
+        }),
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithClient(<BorosPairTicket />);
+    await waitFor(() =>
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+    );
+    await user.selectOptions(screen.getByLabelText('Market A'), '960');
+    await user.selectOptions(screen.getByLabelText('Market B'), '962');
+
+    expect(screen.getByLabelText('Market A')).toHaveValue('961');
+    expect(screen.getByLabelText('Market B')).toHaveValue('962');
+    const dates = within(screen.getByRole('group', { name: 'Maturity' })).getAllByRole('button').map((b) => b.textContent);
+    expect(dates).toEqual([expect.stringContaining(fmtDateLocal(DEC))]);
+  });
+
+  it('says there is no pair when the two markets share no maturity, and quotes nothing', async () => {
+    const quoted: unknown[] = [];
+    server.use(
+      ...handlers({
+        ctx: context({
+          markets: [
+            marketRow({ marketId: 970, name: 'Gate ETH Dec', venue: 'Gate', maturity: DEC }),
+            marketRow({ marketId: 971, name: 'Hyperliquid ETH Sep', venue: 'Hyperliquid', maturity: SEP }),
+          ],
+        }),
+      }),
+      http.post('/api/boros/pair/simulate', async ({ request }) => {
+        quoted.push(await request.json());
+        return HttpResponse.json({ ok: false, error: { category: 'validation', message: 'no', retryable: false } }, { status: 409 });
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithClient(<BorosPairTicket />);
+    await waitFor(() =>
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+    );
+    await user.selectOptions(screen.getByLabelText('Market A'), '970');
+    await user.selectOptions(screen.getByLabelText('Market B'), '971');
+    await user.type(screen.getByLabelText(/^Size per market/), '1000');
+
+    expect(
+      await screen.findByText("Gate ETH Dec · USDT and Hyperliquid ETH Sep · USDT share no maturity, so they can't be paired."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'Maturity' })).toBeNull();
+    await new Promise((r) => setTimeout(r, 400));
+    expect(quoted).toHaveLength(0);
+  });
+
+  it('offers the coins Boros lists, and a coin narrows both legs to its markets', async () => {
+    const user = userEvent.setup();
+    server.use(...handlers());
+    renderWithClient(<BorosPairTicket />);
+    await waitFor(() => expect(within(screen.getByRole('group', { name: 'Coin' })).getAllByRole('button').length).toBeGreaterThan(0));
+    const coins = within(screen.getByRole('group', { name: 'Coin' })).getAllByRole('button').map((b) => b.textContent);
+    expect(coins).toEqual(['ETH', 'BTC']);
+    // No Maturity row until a coin is chosen.
+    expect(screen.queryByRole('group', { name: 'Maturity' })).toBeNull();
+
+    await user.click(chip('Coin', 'BTC'));
+    const options = [...(screen.getByLabelText('Market A') as HTMLSelectElement).options].map((o) => o.textContent);
+    expect(options).toEqual(['Select market', 'OKX BTC · BTC']);
+  });
+
+  it('clears the legs when the coin changes', async () => {
+    const user = userEvent.setup();
+    server.use(...handlers());
+    renderWithClient(<BorosPairTicket />);
+    await waitFor(() =>
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+    );
+    await user.selectOptions(screen.getByLabelText('Market A'), String(HL));
+    expect(chip('Coin', 'ETH')).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(chip('Coin', 'BTC'));
+    expect(screen.getByLabelText('Market A')).toHaveValue('');
+    expect(chip('Coin', 'BTC')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('reads two same-named markets apart by their collateral', async () => {
+    // Hyperliquid lists BTC once against BTC and once against USDT, under the
+    // same name; only the collateral tells them apart.
+    server.use(
+      ...handlers({
+        ctx: context({
+          markets: [
+            marketRow({ marketId: 950, name: 'Hyperliquid BTC 31 Aug 2026', base: 'BTC', tokenId: 1, collateral: 'BTC' }),
+            marketRow({ marketId: 951, name: 'Hyperliquid BTC 31 Aug 2026', base: 'BTC', tokenId: 3, collateral: 'USDT' }),
+          ],
+        }),
+      }),
+    );
+    renderWithClient(<BorosPairTicket />);
+    await waitFor(() =>
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+    );
+    const labels = [...(screen.getByLabelText('Market A') as HTMLSelectElement).options].map((o) => o.textContent);
+    expect(labels).toEqual(['Select market', 'Hyperliquid BTC · BTC', 'Hyperliquid BTC · USDT']);
   });
 });
 
@@ -1504,12 +1697,12 @@ describe('BorosPairTicket — slippage is stated, not silently clamped', () => {
     renderWithClient(<BorosPairTicket />);
     await fillTicket(user);
 
-    await user.click(screen.getByTitle(/Change the tolerance/));
+    await user.click(screen.getByTitle(/Max slippage per market|Change max slippage/));
     const slip = screen.getByLabelText(/Max slippage/);
     await user.clear(slip);
     await user.type(slip, '50');
 
-    expect(await screen.findByText(/Max slippage must be greater than 0/)).toBeInTheDocument();
+    expect(await screen.findByText(/Max slippage must be above 0/)).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByRole('button', { name: /Confirm/ })).toBeDisabled(),
     );
@@ -1527,18 +1720,442 @@ describe('BorosPairTicket — slippage is stated, not silently clamped', () => {
     renderWithClient(<BorosPairTicket />);
     await fillTicket(user);
 
-    await user.click(screen.getByTitle(/Change the tolerance/));
+    await user.click(screen.getByTitle(/Max slippage per market|Change max slippage/));
     const slip = screen.getByLabelText(/Max slippage/);
     await user.clear(slip);
     await user.type(slip, '0');
 
-    expect(await screen.findByText(/Max slippage must be greater than 0/)).toBeInTheDocument();
+    expect(await screen.findByText(/Max slippage must be above 0/)).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByRole('button', { name: /Confirm/ })).toBeDisabled(),
     );
 
     // A cleared box is the same dishonesty — empty on screen, seed on the wire.
     await user.clear(slip);
-    expect(await screen.findByText(/Max slippage must be greater than 0/)).toBeInTheDocument();
+    expect(await screen.findByText(/Max slippage must be above 0/)).toBeInTheDocument();
+  });
+});
+
+describe('BorosPairTicket — spread ticket', () => {
+  const spreadRow = (over: Record<string, unknown> = {}) =>
+    marketRow({
+      marketId: SPREAD_OPP_MARKET_ID,
+      name: 'ETH Spread HL-GATE 27 Nov 2026',
+      venue: 'HL-GATE',
+      tokenId: 2,
+      collateral: 'ETH',
+      maturity: SPREAD_OPP_MATURITY,
+      midApr: 0.0348,
+      markApr: 0.0348,
+      collateralPriceUsd: 2_500,
+      spreadVenues: ['HYPERLIQUID', 'GATE'],
+      closeOnly: false,
+      ...over,
+    });
+  const spreadHandlers = (
+    onSimulate: (b: Record<string, unknown>) => void,
+    extra: {
+      available?: number;
+      execute?: () => Response;
+      onExecute?: (b: Record<string, unknown>) => void;
+      spread?: Record<string, unknown>;
+      gasBalanceUsd?: number;
+      extraMarkets?: ReturnType<typeof marketRow>[];
+      singles?: Record<string, unknown>;
+      gateSingle?: Record<string, unknown>;
+    } = {},
+  ) =>
+    handlers({
+      onSimulate,
+      execute: extra.execute,
+      onExecute: extra.onExecute,
+      gasBalanceUsd: extra.gasBalanceUsd,
+      ctx: context({
+        markets: [
+          marketRow({ marketId: 209, name: 'Hyperliquid ETH 27 Nov 2026', venue: 'Hyperliquid', tokenId: 2, collateral: 'ETH', maturity: SPREAD_OPP_MATURITY, ...extra.singles }),
+          marketRow({ marketId: 211, name: 'Gate ETHUSDT 27 Nov 2026', venue: 'Gate', tokenId: 2, collateral: 'ETH', maturity: SPREAD_OPP_MATURITY, ...extra.singles, ...extra.gateSingle }),
+          ...(extra.extraMarkets ?? []),
+        ],
+        spreadMarkets: [spreadRow(extra.spread)],
+        crossByToken: [{ tokenId: 2, available: extra.available ?? 10 }],
+      }),
+      sim: {
+        legs: [
+          simLeg({
+            marketId: SPREAD_OPP_MARKET_ID,
+            marketName: 'ETH Spread HL-GATE 27 Nov 2026',
+            venue: 'HL-GATE',
+            execApr: 0.0285,
+            liquidationApr: 0.051,
+            marginRequired: 0.000864,
+            sizing: { currentSize: 0, deltaSize: -0.121, resultingSize: -0.121, opposing: false, flips: false, clampedToClose: false, orderSide: 'short' },
+          }),
+        ],
+        estSpreadApr: 0.0265,
+        marginRequiredTotal: 0.000864,
+        costToCrossSize: 0.000017,
+        collateral: 'ETH',
+        collateralPriceUsd: 2_500,
+      },
+    });
+
+  it.each([
+    ['paused', { closeOnly: true, paused: true }],
+    ['close-only', { closeOnly: true, paused: false }],
+  ])('a %s spread is treated as no spread: the wizard prefill arms the two singles', async (_label, spread) => {
+    const bodies: Record<string, unknown>[] = [];
+    server.use(...spreadHandlers((b) => bodies.push(b), { spread }));
+    const user = userEvent.setup();
+    renderWithClient(
+      <BorosPrefillHarness
+        guided
+        prefill={{ base: 'ETH', longVenue: 'Gate', shortVenue: 'Hyperliquid', maturity: SPREAD_OPP_MATURITY, size: 300, sizeBase: 0.121 }}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'fire' }));
+    expect(await screen.findByRole('button', { name: /Confirm · 2 Boros market orders/ })).toBeInTheDocument();
+    expect(screen.getByLabelText('Market A')).toHaveValue('211');
+    expect(screen.getByLabelText('Market B')).toHaveValue('209');
+    expect(screen.queryByText('ETH Spread HL-GATE')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Tick Reduce-only/)).not.toBeInTheDocument();
+    await waitFor(() => expect(bodies.length).toBeGreaterThan(0));
+    expect((bodies[bodies.length - 1] as { legs: { marketId: number }[] }).legs.map((l) => l.marketId)).toEqual([211, 209]);
+  });
+
+  it('arms the one spread market, with one liquidation row and one Boros order', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    server.use(...spreadHandlers((b) => bodies.push(b)));
+    const user = userEvent.setup();
+    renderWithClient(
+      <BorosPrefillHarness
+        guided
+        prefill={{ base: 'ETH', longVenue: 'Gate', shortVenue: 'Hyperliquid', maturity: SPREAD_OPP_MATURITY, size: 300, sizeBase: 0.121 }}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'fire' }));
+
+    // The same layout as a hand-picked pair: the singles in the slots, and
+    // "Trade on" naming the one spread market the order goes to.
+    expect(await screen.findByText('ETH Spread HL-GATE')).toBeInTheDocument();
+    expect(screen.getByText('Boros market A')).toBeInTheDocument();
+    expect(screen.getByLabelText('Market A')).toHaveValue('211');
+    expect(screen.getByLabelText('Market B')).toHaveValue('209');
+    expect(screen.getByLabelText(/^Size \(ETH\)/)).toHaveValue('0.121');
+
+    expect(await screen.findByText('Liquidation APR')).toBeInTheDocument();
+    expect(screen.queryByText(/ liquidation APR$/)).not.toBeInTheDocument();
+    expect(screen.getByText('Margin usage')).toBeInTheDocument();
+    expect(screen.getByText('Trade fee')).toBeInTheDocument();
+    expect(screen.getByText('Est. spread after settlement fees')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Confirm · 1 Boros market order/ })).toBeInTheDocument();
+
+    await waitFor(() => expect(bodies.length).toBeGreaterThan(0));
+    const last = bodies[bodies.length - 1] as { legs: { marketId: number; direction: string; size: number }[]; onlyLeg?: number };
+    expect(last.legs).toEqual([expect.objectContaining({ marketId: SPREAD_OPP_MARKET_ID, direction: 'short', size: 0.121 })]);
+    expect(last.onlyLeg).toBeUndefined();
+  });
+
+  it('a $6M spread open that fills 60% offers Retry the rest, and the retry sends exactly the other 40%', async () => {
+    const SIZE = 2_333;
+    const FILLED = 1_399.8;
+    const REST = 933.2;
+    const spreadFill = (filledSize: number, shortfallSize: number) =>
+      HttpResponse.json(
+        env({
+          result: {
+            legs: [
+              {
+                marketId: SPREAD_OPP_MARKET_ID,
+                direction: 'short',
+                filledSize,
+                shortfallSize,
+                execApr: 0.0285,
+                feeSize: 1,
+                failure: shortfallSize > 0 ? { code: 'insufficient-depth', message: 'thin' } : null,
+              },
+            ],
+            hedgedSize: filledSize,
+            unhedgedSize: 0,
+            unhedgedLeg: null,
+            realisedSpreadApr: null,
+            partial: shortfallSize > 0,
+            filledNothing: false,
+            allLegsSubmitted: true,
+          },
+          estimate: null,
+          warnings: [],
+        }),
+      );
+    const answers = [() => spreadFill(FILLED, REST), () => spreadFill(REST, 0)];
+    let call = 0;
+    const sent: { legs: { marketId: number; direction: string; size: number }[]; onlyLeg?: number }[] = [];
+    server.use(
+      ...spreadHandlers(() => undefined, {
+        available: 3_000,
+        execute: () => answers[Math.min(call++, answers.length - 1)](),
+        onExecute: (b) => sent.push(b as (typeof sent)[number]),
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithClient(
+      <BorosPrefillHarness
+        guided
+        prefill={{ base: 'ETH', longVenue: 'Gate', shortVenue: 'Hyperliquid', maturity: SPREAD_OPP_MATURITY, size: SIZE * 2_500, sizeBase: SIZE }}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'fire' }));
+    await screen.findByText('ETH Spread HL-GATE');
+    expect(screen.getByLabelText(/^Size \(ETH\)/)).toHaveValue(String(SIZE));
+
+    const confirm = await screen.findByRole('button', { name: /Confirm · 1 Boros market order/ });
+    await waitFor(() => expect(confirm).not.toBeDisabled());
+    await user.pointer({ keys: '[MouseLeft>]', target: confirm });
+    await waitFor(() => expect(screen.queryByRole('status')).toBeInTheDocument(), { timeout: 3_000 });
+
+    const report = within(screen.getByRole('status'));
+    expect(report.getByText('Partly filled')).toBeInTheDocument();
+    expect(report.getByText(/^ETH Spread HL-GATE 27 Nov 2026 · short/)).toBeInTheDocument();
+    expect(report.queryByText('Fee')).not.toBeInTheDocument();
+    expect(report.queryByRole('button', { name: 'Complete now at market' })).not.toBeInTheDocument();
+    await user.click(report.getByRole('button', { name: 'Retry the rest' }));
+
+    await waitFor(() => expect(screen.getByLabelText(/^Size \(ETH\)/)).toHaveValue(String(REST)));
+    const retry = await screen.findByRole('button', { name: /Confirm · 1 Boros market order/ });
+    await waitFor(() => expect(retry).not.toBeDisabled());
+    await user.pointer({ keys: '[MouseLeft>]', target: retry });
+    await waitFor(() => expect(sent).toHaveLength(2), { timeout: 3_000 });
+
+    expect(sent[0].legs).toEqual([expect.objectContaining({ marketId: SPREAD_OPP_MARKET_ID, direction: 'short', size: SIZE })]);
+    expect(sent[1].legs).toEqual([expect.objectContaining({ marketId: SPREAD_OPP_MARKET_ID, direction: 'short', size: REST })]);
+    expect(sent[1].onlyLeg).toBeUndefined();
+    expect(sent[0].legs[0].size * 0.6 + sent[1].legs[0].size).toBeCloseTo(SIZE, 6);
+
+    const receipt = within(await screen.findByRole('status'));
+    expect(await receipt.findByText('Filled')).toBeInTheDocument();
+    expect(receipt.getByText(/^ETH Spread HL-GATE 27 Nov 2026 · short/)).toBeInTheDocument();
+    expect(receipt.getByText('Fee')).toBeInTheDocument();
+    expect(receipt.getByText('0.000017 ETH')).toBeInTheDocument();
+  });
+
+  /** The "Trade on" line naming the spread the order goes to, when it shows. */
+  const tradeOn = () => screen.queryByText('ETH Spread HL-GATE');
+  /** The free ticket short Hyperliquid: Gate in slot A (long), Hyperliquid in slot B (short). */
+  const pickShortHl = async (user: ReturnType<typeof userEvent.setup>) => {
+    renderWithClient(<BorosPairTicket />);
+    await waitFor(() =>
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+    );
+    await user.selectOptions(screen.getByLabelText('Market A'), '211');
+    await user.selectOptions(screen.getByLabelText('Market B'), '209');
+  };
+  type SimBody = { legs: { marketId: number; direction: string; size: number }[] };
+
+  it('defaults a picked Pair to its spread market and sends one order on it', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    server.use(...spreadHandlers((b) => bodies.push(b)));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+
+    // One layout either way: the pickers keep the singles, and "Trade on" says the spread takes the order.
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    expect(screen.getByLabelText('Market A')).toHaveValue('211');
+    expect(screen.getByLabelText('Market B')).toHaveValue('209');
+    expect(screen.getByRole('group', { name: 'Maturity' })).toBeInTheDocument();
+    expect(screen.queryByText(/1 Boros order instead of 2/)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText(/^Size \(ETH\)/), '0.121');
+
+    await waitFor(() => expect(bodies.length).toBeGreaterThan(0));
+    const last = bodies[bodies.length - 1] as SimBody;
+    // Short on Hyperliquid (slot B) = short the spread, whose first venue is Hyperliquid.
+    expect(last.legs).toEqual([expect.objectContaining({ marketId: SPREAD_OPP_MARKET_ID, direction: 'short', size: 0.121 })]);
+    expect(await screen.findByRole('button', { name: /Confirm · 1 Boros market order/ })).toBeInTheDocument();
+  });
+
+  it('reads the side from the spread\'s own leg order, whichever venue it lists first', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    server.use(
+      ...spreadHandlers((b) => bodies.push(b), {
+        spread: { name: 'ETH Spread GATE-HL 27 Nov 2026', venue: 'GATE-HL', spreadVenues: ['GATE', 'HYPERLIQUID'] },
+      }),
+    );
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(screen.getByText('ETH Spread GATE-HL')).toBeInTheDocument());
+    await user.type(screen.getByLabelText(/^Size \(ETH\)/), '0.121');
+    // Short on Hyperliquid = short leg 2 = long a spread listed Gate first.
+    await waitFor(() =>
+      expect((bodies[bodies.length - 1] as SimBody | undefined)?.legs).toEqual([
+        expect.objectContaining({ marketId: SPREAD_OPP_MARKET_ID, direction: 'long', size: 0.121 }),
+      ]),
+    );
+  });
+
+  it('offers no way to put a pair with a tradable spread on its singles', async () => {
+    server.use(...spreadHandlers(() => {}));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    expect(screen.queryByRole('radiogroup', { name: 'Trade on' })).not.toBeInTheDocument();
+    expect(screen.queryByText('2 single markets')).not.toBeInTheDocument();
+    // Re-picking the same singles lands back on the spread.
+    await user.selectOptions(screen.getByLabelText('Market A'), '211');
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    expect(await screen.findByRole('button', { name: /Confirm · 1 Boros market order/ })).toBeInTheDocument();
+  });
+
+  it('swaps sides on the spread, and the singles behind it follow', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    server.use(...spreadHandlers((b) => bodies.push(b)));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Swap markets' }));
+    // The pickers show the singles in their new slots.
+    expect(screen.getByLabelText('Market A')).toHaveValue('209');
+    expect(screen.getByLabelText('Market B')).toHaveValue('211');
+    await user.type(screen.getByLabelText(/^Size \(ETH\)/), '0.121');
+    await waitFor(() =>
+      expect((bodies[bodies.length - 1] as SimBody | undefined)?.legs).toEqual([
+        expect.objectContaining({ marketId: SPREAD_OPP_MARKET_ID, direction: 'long' }),
+      ]),
+    );
+
+    // Single trades leg A alone: the spread hands back its first single
+    // (Hyperliquid, now in slot A) instead of clearing the pick.
+    await user.click(screen.getByRole('radio', { name: 'Single' }));
+    expect(screen.getByRole('combobox', { name: 'Market' })).toHaveValue('209');
+    expect(tradeOn()).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['paused', { closeOnly: true, paused: true }],
+    ['close-only', { closeOnly: true, paused: false }],
+  ])('keeps the singles when the spread is %s', async (_label, spread) => {
+    server.use(...spreadHandlers(() => {}, { spread }));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    expect(screen.getByLabelText('Market A')).toHaveValue('211');
+    expect(screen.getByLabelText('Market B')).toHaveValue('209');
+    expect(tradeOn()).not.toBeInTheDocument();
+  });
+
+  it('a close goes back to the singles when the spread holds nothing', async () => {
+    server.use(...spreadHandlers(() => {}));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    await user.click(screen.getByRole('checkbox', { name: 'Reduce-only' }));
+    await waitFor(() => expect(tradeOn()).not.toBeInTheDocument());
+    expect(screen.getByLabelText('Market A')).toHaveValue('211');
+    expect(screen.getByLabelText('Market B')).toHaveValue('209');
+  });
+
+  it('a close stays on the spread when the spread holds the position', async () => {
+    server.use(...spreadHandlers(() => {}, { spread: { currentSize: -0.121 } }));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    await user.click(screen.getByRole('checkbox', { name: 'Reduce-only' }));
+    expect(tradeOn()).toBeInTheDocument();
+  });
+
+  // Owner 2026-10-16, case 7: a close stays on a spread that holds a position.
+  it('a close stays on the spread when both singles are held too', async () => {
+    server.use(...spreadHandlers(() => {}, { spread: { currentSize: 0.05 }, singles: { currentSize: 0.2 } }));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    await user.click(screen.getByRole('checkbox', { name: 'Reduce-only' }));
+    expect(tradeOn()).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole('slider', { name: 'Share of max size' }).getAttribute('title')).toMatch(/^Max 0\.05 ETH/),
+    );
+  });
+
+  it('a 3.64 spread with one 0.36 Gate single held: Reduce-only stays on the spread, max 3.64', async () => {
+    server.use(...spreadHandlers(() => {}, { spread: { currentSize: 3.64 }, gateSingle: { currentSize: 0.36 } }));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    await user.click(screen.getByRole('checkbox', { name: 'Reduce-only' }));
+    expect(tradeOn()).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole('slider', { name: 'Share of max size' }).getAttribute('title')).toMatch(/^Max 3\.64 ETH/),
+    );
+  });
+
+  it('a close with one single held and an empty spread goes to the singles', async () => {
+    server.use(...spreadHandlers(() => {}, { gateSingle: { currentSize: 0.36 } }));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    await user.click(screen.getByRole('checkbox', { name: 'Reduce-only' }));
+    await waitFor(() => expect(tradeOn()).not.toBeInTheDocument());
+    expect(screen.getByLabelText('Market A')).toHaveValue('211');
+    expect(screen.getByLabelText('Market B')).toHaveValue('209');
+  });
+
+  it('an open with a single held still trades on the spread (ED-6607)', async () => {
+    server.use(...spreadHandlers(() => {}, { spread: { currentSize: 3.64 }, gateSingle: { currentSize: 0.36 } }));
+    const user = userEvent.setup();
+    await pickShortHl(user);
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+    expect(screen.getByRole('checkbox', { name: 'Reduce-only' })).not.toBeChecked();
+    expect(await screen.findByRole('button', { name: /Confirm · 1 Boros market order/ })).toBeInTheDocument();
+  });
+
+  it('keeps the two single markets when the venues list no spread at that maturity', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const LATER = SPREAD_OPP_MATURITY + 86_400;
+    server.use(
+      ...spreadHandlers((b) => bodies.push(b), {
+        extraMarkets: [
+          marketRow({ marketId: 219, name: 'Hyperliquid ETH 28 Nov 2026', venue: 'Hyperliquid', tokenId: 2, collateral: 'ETH', maturity: LATER }),
+          marketRow({ marketId: 221, name: 'Gate ETHUSDT 28 Nov 2026', venue: 'Gate', tokenId: 2, collateral: 'ETH', maturity: LATER }),
+        ],
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithClient(
+      <BorosPrefillHarness
+        prefill={{ base: 'ETH', longVenue: 'Gate', shortVenue: 'Hyperliquid', maturity: SPREAD_OPP_MATURITY + 86_400, size: 300 }}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'fire' }));
+
+    expect(await screen.findByText('Market A')).toBeInTheDocument();
+    expect(screen.queryByText(/Spread HL-GATE/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /HL-GATE/ })).not.toBeInTheDocument();
+  });
+
+  it('a prefill after a hand-picked spread shows the prefilled pair, not the singles picked before', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const LATER = SPREAD_OPP_MATURITY + 86_400;
+    server.use(
+      ...spreadHandlers((b) => bodies.push(b), {
+        extraMarkets: [
+          marketRow({ marketId: 219, name: 'Hyperliquid ETH 28 Nov 2026', venue: 'Hyperliquid', tokenId: 2, collateral: 'ETH', maturity: LATER }),
+          marketRow({ marketId: 221, name: 'Gate ETHUSDT 28 Nov 2026', venue: 'Gate', tokenId: 2, collateral: 'ETH', maturity: LATER }),
+        ],
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithClient(
+      <BorosPrefillHarness prefill={{ base: 'ETH', longVenue: 'Gate', shortVenue: 'Hyperliquid', maturity: LATER, size: 300, sizeBase: 0.121 }} />,
+    );
+    await waitFor(() =>
+      expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+    );
+    await user.selectOptions(screen.getByLabelText('Market A'), '209');
+    await user.selectOptions(screen.getByLabelText('Market B'), '211');
+    await waitFor(() => expect(tradeOn()).toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: 'fire' }));
+    await waitFor(() => expect(screen.getByLabelText('Market A')).toHaveValue('221'));
+    expect(screen.getByLabelText('Market B')).toHaveValue('219');
+    expect(tradeOn()).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect((bodies[bodies.length - 1] as SimBody).legs.map((l) => l.marketId)).toEqual([221, 219]),
+    );
   });
 });

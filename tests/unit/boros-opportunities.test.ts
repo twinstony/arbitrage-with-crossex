@@ -11,10 +11,19 @@ import { describe, expect, it } from 'vitest';
 import type { BorosMarket, BorosOrderBook } from '../../src/core/boros/client';
 import {
   borosAprFloor,
+  borosCashToLiquidationRate,
   borosInitialMarginUsd,
+  borosLiquidationApr,
+  borosLiquidationRate,
+  borosMarginForLiquidationRate,
+  borosSuggestedLiquidationApr,
   buildOpportunities,
+  clippedCrossCostUsd,
+  crossCostUsd,
   groupBorosMarkets,
   normalizeUnderlying,
+  notionalForCapital,
+  PERP_SLIPPAGE_CLIP_USD,
   perpInitialMarginUsd,
   walkBorosBook,
   type BuildOpportunitiesInput,
@@ -22,6 +31,7 @@ import {
 } from '../../src/core/boros/opportunities';
 import { SECONDS_IN_YEAR } from '../../src/core/boros/venue';
 import type { NormalizedBook } from '../../src/core/estimate/books';
+import type { PositionLimit } from '../../src/core/positionLimit';
 import { imInputs } from '../helpers/boros-fixtures';
 
 const NOW = 1_752_000_000;
@@ -36,12 +46,16 @@ const FLOOR = 1.00005 ** (770 * 2) - 1;
 /** Venue max leverage, deliberately different per venue. */
 const HL_LEVERAGE = 10;
 const BN_LEVERAGE = 20;
+/** Venue max leverage per symbol, with no practical cap on the position. */
+const limits = (rows: [string, number][]): Map<string, PositionLimit> =>
+  new Map(rows.map(([symbol, leverage]) => [symbol, { leverage, maxUsd: 1e15 }]));
 
 const HL_SYMBOL = 'HYPERLIQUID_FUTURE_ETH_USDC';
 const BN_SYMBOL = 'BINANCE_FUTURE_ETH_USDT';
 
 const hlMarket: BorosMarket = {
   maxRateDeviationApr: 0.016,
+  spreadVenues: null,
   marketId: 155,
   tokenId: 3,
   name: 'Hyperliquid ETH 31 Aug 2026',
@@ -106,7 +120,7 @@ function input(over: Partial<BuildOpportunitiesInput> = {}): BuildOpportunitiesI
       ['BINANCE:ETH', BN_SYMBOL],
     ]),
     crossexVenues: new Set(['BINANCE', 'BYBIT', 'GATE', 'HYPERLIQUID', 'KRAKEN', 'LIGHTER', 'OKX']),
-    leverageMaxBySymbol: new Map([
+    positionLimitBySymbol: limits([
       [HL_SYMBOL, HL_LEVERAGE],
       [BN_SYMBOL, BN_LEVERAGE],
     ]),
@@ -225,9 +239,9 @@ describe('buildOpportunities — canonical pair (both-market entry, close at mat
     expect(group.secondsToMaturity).toBe(30 * DAY);
     expect(group.pairs).toHaveLength(1);
     const pair = group.bestPair!;
-    expect(pair.shortLeg.marketId).toBe(155);
+    expect(pair.borosLegs[0].marketId).toBe(155);
     expect(pair.shortLeg.crossexSymbol).toBe(HL_SYMBOL);
-    expect(pair.longLeg.marketId).toBe(101);
+    expect(pair.borosLegs[1].marketId).toBe(101);
     expect(pair.longLeg.crossexSymbol).toBe(BN_SYMBOL);
     expect(pair.base).toBe('ETH');
   });
@@ -235,8 +249,8 @@ describe('buildOpportunities — canonical pair (both-market entry, close at mat
   it('locks the bid of A against the ask of B, and reports the book impact', () => {
     const pair = result().groups[0].bestPair!;
     // SHORT fixed sells into A's bids (8.99%); LONG fixed lifts B's asks (4.51%).
-    expect(pair.shortLeg.execApr).toBeCloseTo(0.0899, 10);
-    expect(pair.longLeg.execApr).toBeCloseTo(0.0451, 10);
+    expect(pair.borosLegs[0].execApr).toBeCloseTo(0.0899, 10);
+    expect(pair.borosLegs[1].execApr).toBeCloseTo(0.0451, 10);
     expect(pair.grossSpreadApr).toBeCloseTo(0.09 - 0.045, 10);
     expect(pair.execSpreadApr).toBeCloseTo(0.0899 - 0.0451, 10);
     expect(pair.borosImpactApr).toBeCloseTo(0.045 - (0.0899 - 0.0451), 10);
@@ -349,6 +363,171 @@ describe('borosInitialMarginUsd', () => {
   });
 });
 
+describe('borosLiquidationRate', () => {
+  // Live prod positions on 2026-10-14, with the liquidationApr the venue's
+  // Explorer.calcLiquidationRate reported for each. availValue is the
+  // account's value less this position's value and MM, from
+  // /v1/accounts/market-acc-infos-by-root; t is data.timeToMaturity.
+  const floorAt = (iTickThresh: number, tickStep: number) => 1.00005 ** (iTickThresh * tickStep) - 1;
+  const t = 1_353_600 / SECONDS_IN_YEAR;
+  it.each([
+    // [market, size, availValue, kMM, floor, tThresh (s), venue liquidationApr]
+    ['216 HYPE short, mark above the floor', -200, 42.302315700960776, 2 / 3, floorAt(1134, 2), 432_000, 2.956661852716088],
+    ['217 HYPE long, mark below minus the floor', 200, 41.13959774416658, 2 / 3, floorAt(1134, 2), 432_000, -2.875395289140153],
+    ['201 BTC long, mark inside the floor', 13.90022719314599, 0.05915736747162836, 4 / 9, floorAt(770, 2), 432_000, -0.06357906125467241],
+    ['203 BTC short, 10-day tThresh', -24.87988, 0.16664755315819701, 4 / 9, floorAt(583, 2), 864_000, 0.10803539855657097],
+  ])('matches the venue on %s', (_label, size, avail, kMM, floor, tThreshSec, venue) => {
+    const got = borosLiquidationRate(size, avail, kMM, floor, t, tThreshSec / SECONDS_IN_YEAR);
+    expect(got).toBeCloseTo(venue, 9);
+  });
+});
+
+describe('borosSuggestedLiquidationApr', () => {
+  it('sits 5% APR past the mark, on the side the position liquidates', () => {
+    expect(borosSuggestedLiquidationApr('long', 0.089)).toBeCloseTo(0.039, 12);
+    expect(borosSuggestedLiquidationApr('short', 0.089)).toBeCloseTo(0.139, 12);
+    expect(borosSuggestedLiquidationApr('long', NaN)).toBeNull();
+  });
+});
+
+describe('borosCashToLiquidationRate', () => {
+  const { kMM } = imInputs;
+  const tThresh = imInputs.tThreshSec / SECONDS_IN_YEAR;
+  const mmPerUnit = kMM * Math.max(T, tThresh);
+
+  it('prices a short above the floor: (target − liq) × (MM per unit + t) per unit', () => {
+    // Both rates above the floor, so MM(r) = |size| × mmPerUnit × r and the
+    // availValue a rate needs is r × |size| × (mmPerUnit + t).
+    const got = borosCashToLiquidationRate(hlMarket, -2, 0.1, 0.139, NOW)!;
+    expect(got).toBeCloseTo(2 * (0.139 - 0.1) * (mmPerUnit + T), 12);
+  });
+
+  it('prices a long inside the floor, where MM is the floor', () => {
+    // 6% → 3%, both inside the ~8% floor: MM is flat, only size × t × r moves.
+    const got = borosCashToLiquidationRate(hlMarket, 5, 0.06, 0.03, NOW)!;
+    expect(got).toBeCloseTo(5 * T * (0.06 - 0.03), 12);
+  });
+
+  it('is what the contract solve needs to land exactly on the target', () => {
+    const avail = 0.004;
+    const liq = borosLiquidationRate(-1, avail, kMM, FLOOR, T, tThresh)!;
+    const cash = borosCashToLiquidationRate(hlMarket, -1, liq, liq + 0.05, NOW)!;
+    expect(borosLiquidationRate(-1, avail + cash, kMM, FLOOR, T, tThresh)).toBeCloseTo(liq + 0.05, 9);
+  });
+
+  it('is 0 once the position is already past the target', () => {
+    expect(borosCashToLiquidationRate(hlMarket, -1, 0.2, 0.139, NOW)).toBe(0);
+    expect(borosCashToLiquidationRate(hlMarket, 1, 0.01, 0.039, NOW)).toBe(0);
+  });
+
+  it('is null at maturity or with no MM coefficient', () => {
+    expect(borosCashToLiquidationRate(hlMarket, 1, 0.06, 0.03, MATURITY)).toBeNull();
+    expect(borosCashToLiquidationRate({ ...hlMarket, kMM: NaN }, 1, 0.06, 0.03, NOW)).toBeNull();
+  });
+});
+
+describe('borosMarginForLiquidationRate', () => {
+  const { kMM, kIM } = imInputs;
+  const tThresh = imInputs.tThreshSec / SECONDS_IN_YEAR;
+  const mmPerUnit = kMM * Math.max(T, tThresh);
+
+  it('prices a new short: the availValue the target needs plus the upfront fixed cost', () => {
+    // availValue = margin − size × execApr × t; at liquidation it equals
+    // MM(r) − size × t × r, and 13.9% is above the floor.
+    const got = borosMarginForLiquidationRate(hlMarket, -2, 0.09, 0.139, NOW)!;
+    expect(got).toBeCloseTo(2 * 0.139 * (mmPerUnit + T) - 2 * 0.09 * T, 12);
+  });
+
+  it('gives back the initial margin at the rate that margin liquidates at', () => {
+    const liq = borosLiquidationApr(hlMarket, 0.09, 'short', NOW)!;
+    const im = Math.max(0.09, FLOOR) * kIM * Math.max(T, tThresh);
+    expect(borosMarginForLiquidationRate(hlMarket, -1, 0.09, liq, NOW)).toBeCloseTo(im, 12);
+  });
+
+  it('is null at maturity', () => {
+    expect(borosMarginForLiquidationRate(hlMarket, -1, 0.09, 0.139, MATURITY)).toBeNull();
+  });
+});
+
+describe('borosLiquidationApr', () => {
+  const { kIM, kMM } = imInputs;
+
+  it('solves a short above the floor with MM growing with the mark', () => {
+    // Liquidated where cash 0.09 × (kIM + 1) × t equals MM kMM × mark × t
+    // less the position value −mark × t. The old closed form gave 10.29%.
+    expect(borosLiquidationApr(hlMarket, 0.09, 'short', NOW)).toBeCloseTo((0.09 * (1 + kIM)) / (1 + kMM), 12);
+  });
+
+  it('solves a short that opens inside the floor and liquidates above it', () => {
+    // Margin is charged at the floor; at liquidation the mark is past it, so
+    // MM uses the mark. The old closed form kept MM at the floor: 8.143%.
+    const liq = borosLiquidationApr(hlMarket, 0.07, 'short', NOW)!;
+    expect(liq).toBeCloseTo((FLOOR * kIM + 0.07) / (1 + kMM), 12);
+    expect(liq).toBeGreaterThan(FLOOR);
+  });
+
+  it('keeps MM at the floor when the mark stays inside it', () => {
+    // Long at 4.2%: liq = 4.2% − floor × (kIM − kMM), same as before.
+    expect(borosLiquidationApr(hlMarket, 0.042, 'long', NOW)).toBeCloseTo(0.042 - FLOOR * (kIM - kMM), 12);
+  });
+
+  it('mirrors a long on a negative rate', () => {
+    expect(borosLiquidationApr(hlMarket, -0.09, 'long', NOW)).toBeCloseTo((-0.09 * (1 + kIM)) / (1 + kMM), 12);
+  });
+
+  it('uses tThresh for the margin time near maturity', () => {
+    // 1 day left, 5-day tThresh: margin and MM use 5 days, the value 1 day.
+    const near = { ...hlMarket, maturity: NOW + DAY };
+    expect(borosLiquidationApr(near, 0.09, 'short', NOW)).toBeCloseTo((0.09 * kIM * 5 + 0.09) / (1 + kMM * 5), 12);
+  });
+
+  it('is null past max(250%, 10 × |mark|), where the Boros app shows N/A', () => {
+    const liq = (2.4 * (1 + kIM)) / (1 + kMM); // ≈ 266%
+    expect(borosLiquidationApr({ ...hlMarket, markApr: 0.089 }, 2.4, 'short', NOW)).toBeNull();
+    expect(borosLiquidationApr({ ...hlMarket, markApr: 0.3 }, 2.4, 'short', NOW)).toBeCloseTo(liq, 12);
+  });
+
+  it('is null on a matured market or without kMM', () => {
+    expect(borosLiquidationApr({ ...hlMarket, maturity: NOW }, 0.09, 'short', NOW)).toBeNull();
+    expect(borosLiquidationApr({ ...hlMarket, kMM: 0 }, 0.09, 'short', NOW)).toBeNull();
+  });
+});
+
+describe('liquidation figures count time as the venue does', () => {
+  // 8-hour market, 3 days left by the clock, last settled 7h50m ago.
+  const SINCE = 7 * 3_600 + 50 * 60;
+  const late: BorosMarket = { ...hlMarket, maturity: NOW + 3 * DAY, timeToMaturitySec: 3 * DAY + SINCE };
+  // The same market with the clock already at the venue's figure.
+  const onVenueTime: BorosMarket = { ...hlMarket, maturity: NOW + 3 * DAY + SINCE };
+  const onClock: BorosMarket = { ...hlMarket, maturity: NOW + 3 * DAY };
+
+  it('liquidation APR', () => {
+    const want = borosLiquidationApr(onVenueTime, 0.09, 'short', NOW)!;
+    expect(borosLiquidationApr(late, 0.09, 'short', NOW)).toBeCloseTo(want, 12);
+    expect(Math.abs(want - borosLiquidationApr(onClock, 0.09, 'short', NOW)!)).toBeGreaterThan(1e-4);
+  });
+
+  it('margin for a liquidation rate', () => {
+    expect(borosMarginForLiquidationRate(late, -2, 0.09, 0.139, NOW)).toBeCloseTo(
+      borosMarginForLiquidationRate(onVenueTime, -2, 0.09, 0.139, NOW)!,
+      12,
+    );
+  });
+
+  it('cash to a liquidation rate', () => {
+    expect(borosCashToLiquidationRate(late, -2, 0.1, 0.139, NOW)).toBeCloseTo(
+      borosCashToLiquidationRate(onVenueTime, -2, 0.1, 0.139, NOW)!,
+      12,
+    );
+  });
+
+  it('stays null once the clock passes maturity, whatever the venue figure says', () => {
+    const matured = { ...late, maturity: NOW };
+    expect(borosLiquidationApr(matured, 0.09, 'short', NOW)).toBeNull();
+    expect(borosMarginForLiquidationRate(matured, -2, 0.09, 0.139, NOW)).toBeNull();
+  });
+});
+
 describe('perpInitialMarginUsd', () => {
   it('sizes the leg at the venue max leverage', () => {
     expect(perpInitialMarginUsd(1_000_000, 10)).toBeCloseTo(100_000, 6);
@@ -373,8 +552,8 @@ describe('buildOpportunities — capital and the APR on capital', () => {
 
   it('models each leg margin and sums them into capital', () => {
     const pair = buildOpportunities(input(), opts()).groups[0].bestPair!;
-    expect(pair.capital.borosShortImUsd).toBeCloseTo(borosShort, 6);
-    expect(pair.capital.borosLongImUsd).toBeCloseTo(borosLong, 6);
+    expect(pair.capital.borosIms[0].imUsd).toBeCloseTo(borosShort, 6);
+    expect(pair.capital.borosIms[1].imUsd).toBeCloseTo(borosLong, 6);
     expect(pair.capital.perpShortImUsd).toBeCloseTo(100_000, 6);
     expect(pair.capital.perpLongImUsd).toBeCloseTo(50_000, 6);
     expect(pair.capital.shortLeverageMax).toBe(HL_LEVERAGE);
@@ -407,7 +586,7 @@ describe('buildOpportunities — capital and the APR on capital', () => {
 
   it('a missing leverage row nulls capital only, naming the venue and symbol', () => {
     const out = buildOpportunities(
-      input({ leverageMaxBySymbol: new Map([[HL_SYMBOL, HL_LEVERAGE]]) }),
+      input({ positionLimitBySymbol: limits([[HL_SYMBOL, HL_LEVERAGE]]) }),
       opts(),
     );
     const pair = out.groups[0].pairs[0];
@@ -433,8 +612,8 @@ describe('buildOpportunities — capital and the APR on capital', () => {
       opts(),
     );
     const pair = out.groups[0].pairs[0];
-    expect(pair.capital.borosShortImUsd).toBeCloseTo(borosShort, 6);
-    expect(pair.capital.borosLongImUsd).toBeNull();
+    expect(pair.capital.borosIms[0].imUsd).toBeCloseTo(borosShort, 6);
+    expect(pair.capital.borosIms[1].imUsd).toBeNull();
     expect(pair.capitalUsd).toBeNull();
     expect(pair.netFixedAprOnCapital).toBeNull();
     expect(pair.reasons.join(' ')).toMatch(
@@ -500,8 +679,8 @@ describe('buildOpportunities — borosEntry: mark', () => {
     const group = out.groups[0];
     expect(group.markets.map((m) => m.bookStatus)).toEqual(['not-fetched', 'not-fetched']);
     const pair = group.bestPair!;
-    expect(pair.shortLeg.execApr).toBeCloseTo(0.089, 10);
-    expect(pair.longLeg.execApr).toBeCloseTo(0.046, 10);
+    expect(pair.borosLegs[0].execApr).toBeCloseTo(0.089, 10);
+    expect(pair.borosLegs[1].execApr).toBeCloseTo(0.046, 10);
     expect(pair.execSpreadApr).toBeCloseTo(0.089 - 0.046, 10);
     expect(pair.borosImpactApr).toBeCloseTo(0.045 - (0.089 - 0.046), 10);
     expect(pair.netFixedApr).not.toBeNull();
@@ -523,8 +702,8 @@ describe('buildOpportunities — borosEntry: mark', () => {
 
     expect(group.pairs).toHaveLength(1);
     const pair = group.pairs[0];
-    expect(pair.shortLeg.marketId).toBe(101);
-    expect(pair.longLeg.marketId).toBe(155);
+    expect(pair.borosLegs[0].marketId).toBe(101);
+    expect(pair.borosLegs[1].marketId).toBe(155);
     expect(pair.execSpreadApr).toBeCloseTo(0.0009, 10);
     expect(pair.grossSpreadApr).toBeCloseTo(0.045 - 0.0453, 10);
   });
@@ -607,7 +786,7 @@ describe('buildOpportunities — degraded modes', () => {
     expect(group.markets.find((m) => m.marketId === 101)!.bookStatus).toBe('insufficient-depth');
     expect(group.markets.find((m) => m.marketId === 101)!.execLongApr).toBeCloseTo(0.0451, 10);
     const pair = group.pairs[0];
-    expect(pair.longLeg.execApr).toBeCloseTo(0.0451, 10);
+    expect(pair.borosLegs[1].execApr).toBeCloseTo(0.0451, 10);
     expect(pair.execSpreadApr).toBeNull();
     expect(pair.borosImpactApr).toBeNull();
     expect(pair.netFixedApr).toBeNull();
@@ -699,7 +878,7 @@ describe('buildOpportunities — degraded modes', () => {
           ['HYPERLIQUID:ETH', HL_SYMBOL],
           ['LIGHTER:ETH', LT_SYMBOL],
         ]),
-        leverageMaxBySymbol: new Map([
+        positionLimitBySymbol: limits([
           [HL_SYMBOL, HL_LEVERAGE],
           [LT_SYMBOL, 50],
         ]),
@@ -707,7 +886,7 @@ describe('buildOpportunities — degraded modes', () => {
       }),
       opts(),
     );
-    const pair = built.groups[0].pairs.find((p) => p.longLeg.marketId === 187)!;
+    const pair = built.groups[0].pairs.find((p) => p.borosLegs[1].marketId === 187)!;
     expect(pair.longLeg.crossexVenue).toBe('LIGHTER');
     expect(pair.longLeg.crossexSymbol).toBe(LT_SYMBOL);
     expect(pair.netFixedApr).not.toBeNull();
@@ -735,7 +914,7 @@ describe('buildOpportunities — degraded modes', () => {
           ['BINANCE:ETH', BN_SYMBOL],
           ['LIGHTER:ETH', LT_SYMBOL],
         ]),
-        leverageMaxBySymbol: new Map([
+        positionLimitBySymbol: limits([
           [HL_SYMBOL, HL_LEVERAGE],
           [BN_SYMBOL, BN_LEVERAGE],
           [LT_SYMBOL, 50],
@@ -749,7 +928,7 @@ describe('buildOpportunities — degraded modes', () => {
     expect(lighter.crossexVenue).toBe('LIGHTER');
     expect(lighter.crossexSymbol).toBe(LT_SYMBOL);
     expect(group.pairs).toHaveLength(3);
-    const ltPair = group.pairs.find((p) => p.shortLeg.marketId === 155 && p.longLeg.marketId === 187)!;
+    const ltPair = group.pairs.find((p) => p.borosLegs[0].marketId === 155 && p.borosLegs[1].marketId === 187)!;
     expect(ltPair.longLeg.crossexVenue).toBe('LIGHTER');
     expect(ltPair.costs.perpEntryFeesUsd).toBeCloseTo(2 * N * 0.0005, 8);
     expect(ltPair.netFixedApr).not.toBeNull();
@@ -795,7 +974,7 @@ describe('buildOpportunities — degraded modes', () => {
     const out = buildOpportunities(
       input({
         symbolsByVenueBase: new Map(),
-        leverageMaxBySymbol: new Map(),
+        positionLimitBySymbol: new Map(),
         venueBooks: new Map([
           ['HYPERLIQUID:ETH', perpBook(0.1)],
           ['BINANCE:ETH', perpBook(0.1)],
@@ -889,8 +1068,8 @@ describe('buildOpportunities — ranking', () => {
     );
     const pairs = out.groups[0].pairs;
     expect(pairs[0].netFixedApr).not.toBeNull();
-    expect(pairs[0].shortLeg.marketId).toBe(155);
-    expect(pairs[0].longLeg.marketId).toBe(101);
+    expect(pairs[0].borosLegs[0].marketId).toBe(155);
+    expect(pairs[0].borosLegs[1].marketId).toBe(101);
     expect(pairs.slice(1).every((p) => p.netFixedApr === null)).toBe(true);
     // Nulls are ordered among themselves by exec spread, then gross spread.
     expect(pairs[1].grossSpreadApr).toBeGreaterThanOrEqual(pairs[2].grossSpreadApr);
@@ -927,7 +1106,7 @@ describe('buildOpportunities — ranking keys on the capital basis', () => {
       ]),
       // OKX has no risk-limit row → every pair touching it prices on notional
       // only, even though its notional spread is the widest in the group.
-      leverageMaxBySymbol: new Map([
+      positionLimitBySymbol: limits([
         [HL_SYMBOL, HL_LEVERAGE],
         [BN_SYMBOL, BN_LEVERAGE],
       ]),
@@ -936,11 +1115,11 @@ describe('buildOpportunities — ranking keys on the capital basis', () => {
 
   it('sinks an unpriceable-capital pair below a priced one that earns less on notional', () => {
     const pairs = buildOpportunities(withOkx(), opts()).groups[0].pairs;
-    expect(pairs[0].shortLeg.marketId).toBe(155);
-    expect(pairs[0].longLeg.marketId).toBe(101);
+    expect(pairs[0].borosLegs[0].marketId).toBe(155);
+    expect(pairs[0].borosLegs[1].marketId).toBe(101);
     expect(pairs[0].netFixedAprOnCapital).not.toBeNull();
     // The pair it beat locks 8.99% − 2.01% on notional versus 8.99% − 4.51%.
-    expect(pairs[1].longLeg.marketId).toBe(158);
+    expect(pairs[1].borosLegs[1].marketId).toBe(158);
     expect(pairs[1].netFixedAprOnCapital).toBeNull();
     expect(pairs[1].netFixedApr).toBeGreaterThan(pairs[0].netFixedApr!);
     expect(pairs.slice(1).every((p) => p.capitalUsd === null)).toBe(true);
@@ -977,7 +1156,7 @@ describe('buildOpportunities — ranking keys on the capital basis', () => {
           ['HYPERLIQUID:SOL', HL_SOL],
           ['BINANCE:SOL', BN_SOL],
         ]),
-        leverageMaxBySymbol: new Map([
+        positionLimitBySymbol: limits([
           [HL_SYMBOL, HL_LEVERAGE],
           [BN_SYMBOL, BN_LEVERAGE],
           [HL_SOL, 100],
@@ -1005,5 +1184,110 @@ describe('buildOpportunities — meta', () => {
       entryMode: 'maker-hedge',
       exitMode: 'roll',
     });
+  });
+});
+
+// Sizing by capital: each pair is priced at the notional whose modelled
+// capital equals the target, and walks its Boros books at that notional.
+describe('notionalForCapital', () => {
+  it('inverts a linear capital to the exact notional', () => {
+    expect(notionalForCapital((n) => n / 7, 100_000)).toBeCloseTo(700_000, 3);
+  });
+
+  it('is null when the capital cannot be modelled at any size', () => {
+    expect(notionalForCapital(() => null, 100_000)).toBeNull();
+  });
+});
+
+describe('buildOpportunities — capital target', () => {
+  const kIM = imInputs.kIM;
+  /** Canonical fixture's capital per $1 of notional (see the capital block). */
+  const perDollar =
+    (0.0899 * 30 * kIM) / 365 + (FLOOR * 30 * kIM) / 365 + 1 / HL_LEVERAGE + 1 / BN_LEVERAGE;
+
+  it('sizes the pair to the capital typed, and reports the notional it solved', () => {
+    const out = buildOpportunities(input(), opts({ capitalUsd: 100_000 }));
+    const pair = out.groups[0].bestPair!;
+    expect(pair.capitalUsd! / 100_000).toBeCloseTo(1, 8);
+    expect(pair.notionalUsd).toBeCloseTo(100_000 / perDollar, 0);
+    expect(out.meta.notionalUsd).toBeNull();
+    expect(out.meta.capitalUsd).toBe(100_000);
+  });
+
+  it('a notional request prices every pair at that notional', () => {
+    const pair = buildOpportunities(input(), opts()).groups[0].bestPair!;
+    expect(pair.notionalUsd).toBe(N);
+  });
+
+  it('walks each Boros book at the pair notional, not a shared one', () => {
+    // $200k at 8.99%, then deep at 8.50%: past $200k the short leg locks less.
+    const books = new Map(input().borosBooks);
+    books.set(155, { marketId: 155, bids: [[0.0899, 200_000], [0.085, 20_000_000]], asks: [[0.0901, 20_000_000]] });
+    const out = buildOpportunities(input({ borosBooks: books }), opts({ capitalUsd: 100_000 }));
+    const pair = out.groups[0].bestPair!;
+    const n = pair.notionalUsd;
+    expect(n).toBeGreaterThan(200_000);
+    const vwap = (200_000 * 0.0899 + (n - 200_000) * 0.085) / n;
+    expect(pair.borosLegs[0].execApr).toBeCloseTo(vwap, 10);
+    expect(pair.capitalUsd! / 100_000).toBeCloseTo(1, 8);
+    // No shared size: the group rows quote no exec rate.
+    expect(out.groups[0].markets.every((m) => m.execShortApr === null && m.bookStatus === 'not-fetched')).toBe(true);
+  });
+
+  it('a target past the Boros depth leaves the pair with no locked rate', () => {
+    const books = new Map(input().borosBooks);
+    books.set(155, { marketId: 155, bids: [[0.0899, 50_000]], asks: [[0.0901, 20_000_000]] });
+    const pair = buildOpportunities(input({ borosBooks: books }), opts({ capitalUsd: 100_000 })).groups[0].pairs[0];
+    expect(pair.execSpreadApr).toBeNull();
+    expect(pair.netFixedAprOnCapital).toBeNull();
+  });
+
+  it('a pair whose capital cannot be modelled says it cannot be sized', () => {
+    const pair = buildOpportunities(
+      input({ positionLimitBySymbol: limits([[HL_SYMBOL, HL_LEVERAGE]]) }),
+      opts({ capitalUsd: 100_000 }),
+    ).groups[0].pairs[0];
+    expect(pair.capitalUsd).toBeNull();
+    expect(pair.netFixedAprOnCapital).toBeNull();
+    expect(pair.reasons.some((r) => r.includes("can't be sized to $100,000 of capital"))).toBe(true);
+  });
+});
+
+// Perp slippage past one clip: a leg bigger than PERP_SLIPPAGE_CLIP_USD is
+// priced at the clip's crossing RATE on its full notional (TWAP'd in clips),
+// never by walking the whole book in one go.
+describe('clippedCrossCostUsd', () => {
+  const MID = 100;
+  // Asks thin out with distance from mid: $0.5M at +1, $1M at +2, then $10M at
+  // +10, so a walk past the clip gets much worse per unit.
+  const BOOK: NormalizedBook = {
+    bids: [[99, 1e9]],
+    asks: [
+      [101, 5_000],
+      [102, 10_000],
+      [110, 100_000],
+    ],
+    ts: 0,
+  };
+
+  it('is the plain walk at or below one clip', () => {
+    for (const n of [250_000, PERP_SLIPPAGE_CLIP_USD]) {
+      expect(clippedCrossCostUsd(BOOK, 'BUY', n, MID)).toEqual(crossCostUsd(BOOK, 'BUY', n / MID, MID));
+    }
+  });
+
+  it('prices a $10M leg at ten times the $1M cost', () => {
+    const clip = crossCostUsd(BOOK, 'BUY', PERP_SLIPPAGE_CLIP_USD / MID, MID)!;
+    const ten = clippedCrossCostUsd(BOOK, 'BUY', 10 * PERP_SLIPPAGE_CLIP_USD, MID)!;
+    expect(ten.costUsd).toBeCloseTo(10 * clip.costUsd, 6);
+    expect(ten.exhausted).toBe(false);
+  });
+
+  it('never exceeds the one-shot walk of the full notional', () => {
+    for (const n of [1.5e6, 3e6, 10e6, 50e6]) {
+      const clipped = clippedCrossCostUsd(BOOK, 'BUY', n, MID)!.costUsd;
+      const oneShot = crossCostUsd(BOOK, 'BUY', n / MID, MID)!.costUsd;
+      expect(clipped).toBeLessThanOrEqual(oneShot);
+    }
   });
 });

@@ -23,13 +23,16 @@
  * (the asset card's missing-perp cue) and re-enters here at step 2.
  */
 import { ArrowRight, Check, ChevronRight } from 'lucide-react';
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import type { BorosLegFill, BorosLegSizing, BorosPairResult, BorosPairSimulation } from '../api/types';
+import { useBorosPairContext } from '../api/queries';
 import { Modal } from '../components/Modal';
 import { isUsdCollateral } from '../lib/boros';
-import { sig } from '../lib/fmt';
+import { prettyVenue, sig } from '../lib/fmt';
+import { useActiveWallet } from '../panels/trackedAddress';
 import { BorosPairTicket } from './BorosPairTicket';
-import { PairResultReport, legSubmitted } from './BorosPairBits';
+import { PairResultReport, legSubmitted, marketName } from './BorosPairBits';
 import { PairTicket } from './PairTicket';
 import { useTradeFlow, type StrategyWizardIntent, type TradeFlowApi } from './TradeFlow';
 
@@ -90,6 +93,7 @@ type SlotFill = {
 type StepOneBook = {
   a: SlotFill;
   b: SlotFill;
+  spread: SlotFill;
   /** The unit every `size` is in, from the ticket that traded. */
   collateral: string;
   /** Display only (spread attribution) — never a source of leg identity:
@@ -98,15 +102,18 @@ type StepOneBook = {
   /** True when the whole book is one clean pair execution — the only case
    * where that execution's realisedSpreadApr describes the book. */
   soleClean: boolean;
+  fee: number | null;
 };
 
 const EMPTY_SLOT: SlotFill = { size: 0, marketId: 0, execApr: null, baseline: null };
 const EMPTY_BOOK: StepOneBook = {
   a: EMPTY_SLOT,
   b: EMPTY_SLOT,
+  spread: EMPTY_SLOT,
   collateral: '',
   lastResult: null,
   soleClean: false,
+  fee: null,
 };
 
 
@@ -145,6 +152,7 @@ function WizardBody({
   flow: TradeFlowApi;
   onViewPositions?: () => void;
 }) {
+  const { t } = useTranslation();
   const resuming = (w.initialStep ?? 1) === 2;
   const [step, setStep] = useState<Step>(w.initialStep ?? 1);
   /** Everything step 1 has executed, as one signed book — see StepOneBook. */
@@ -182,6 +190,11 @@ function WizardBody({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const hedgePlan = useMemo(
+    () => ({ base: w.base, longVenue: w.crossexLongVenue, shortVenue: w.crossexShortVenue }),
+    [w.base, w.crossexLongVenue, w.crossexShortVenue],
+  );
+
   const armPerps = (notionalUsd: number, sizeBase?: number) =>
     prefillPair({
       base: w.base,
@@ -194,7 +207,12 @@ function WizardBody({
 
   /** Fold one accepted execution into the book. Replays never reach this —
    * the ticket skips `onExecuted` for them. */
-  const recordExecution = (result: BorosPairResult, collateral: string, estimate?: BorosPairSimulation | null) =>
+  const recordExecution = (
+    result: BorosPairResult,
+    collateral: string,
+    estimate?: BorosPairSimulation | null,
+    fee?: number | null,
+  ) =>
     setBook((prev) => {
       /**
        * ⚠ Reset before folding when the legs stopped being the same book.
@@ -206,19 +224,26 @@ function WizardBody({
        * whose market differs from the slot's recorded one (or a collateral
        * change) starts the book over from this execution alone.
        */
+      const isSpread = result.legs.length === 1;
+      const slots = isSpread ? [prev.spread] : [prev.a, prev.b];
+      const otherKind = isSpread ? [prev.a, prev.b] : [prev.spread];
       const marketChanged =
-        (legSubmitted(result.legA) && prev.a.marketId !== 0 && prev.a.marketId !== result.legA.marketId) ||
-        (legSubmitted(result.legB) && prev.b.marketId !== 0 && prev.b.marketId !== result.legB.marketId);
+        result.legs.some((leg, i) => legSubmitted(leg) && slots[i] && slots[i].marketId !== 0 && slots[i].marketId !== leg.marketId) ||
+        otherKind.some((slot) => slot.marketId !== 0);
       const collateralChanged =
         prev.collateral !== '' && collateral !== '' && prev.collateral !== collateral;
       const base = marketChanged || collateralChanged ? EMPTY_BOOK : prev;
-      const wasEmpty = Math.abs(base.a.size) <= EPS && Math.abs(base.b.size) <= EPS;
+      const wasEmpty = [base.a, base.b, base.spread].every((slot) => Math.abs(slot.size) <= EPS);
+      const fold = (slot: SlotFill, i: number) =>
+        result.legs[i] ? foldLeg(slot, result.legs[i], estimate?.legs[i]?.sizing ?? null) : slot;
       return {
-        a: foldLeg(base.a, result.legA, estimate?.legA?.sizing ?? null),
-        b: foldLeg(base.b, result.legB, estimate?.legB?.sizing ?? null),
+        a: isSpread ? base.a : fold(base.a, 0),
+        b: isSpread ? base.b : fold(base.b, 1),
+        spread: isSpread ? fold(base.spread, 0) : base.spread,
         collateral: collateral || base.collateral,
         lastResult: result,
-        soleClean: wasEmpty && result.bothLegsSubmitted && !result.partial,
+        soleClean: wasEmpty && result.allLegsSubmitted && !result.partial,
+        fee: fee ?? null,
       };
     });
 
@@ -226,9 +251,10 @@ function WizardBody({
   // the part that does not (residual). Same-signed slots — a deliberate
   // single-leg lock, say — have hedged 0 and read as all-residual, which is
   // exactly what they are.
-  const exposure = Math.abs(book.a.size) + Math.abs(book.b.size);
+  const spreadSize = Math.abs(book.spread.size);
+  const exposure = Math.abs(book.a.size) + Math.abs(book.b.size) + spreadSize;
   const residualSize = Math.abs(book.a.size + book.b.size);
-  const hedged = (exposure - residualSize) / 2;
+  const hedged = (exposure - spreadSize - residualSize) / 2 + spreadSize;
   const stepOneDone = hedged > EPS && residualSize <= EPS * Math.max(1, exposure);
   const lopsided = !stepOneDone && hedged > EPS;
   const oneSided = !stepOneDone && hedged <= EPS && exposure > EPS;
@@ -306,8 +332,8 @@ function WizardBody({
    * empty gap between separators.
    */
   const venuePair = [
-    w.borosShortVenue ? `short ${w.borosShortVenue.toLowerCase()}` : null,
-    w.borosLongVenue ? `long ${w.borosLongVenue.toLowerCase()}` : null,
+    w.borosLongVenue ? t('trade.wizard.venueLong', { venue: prettyVenue(w.borosLongVenue) }) : null,
+    w.borosShortVenue ? t('trade.wizard.venueShort', { venue: prettyVenue(w.borosShortVenue) }) : null,
   ]
     .filter((p): p is string => p !== null)
     .join(' / ');
@@ -316,7 +342,7 @@ function WizardBody({
       {/* A resume is FINISHING a position that already exists — calling that
           "Open this strategy" tells the user they are starting something they
           are half-way through. */}
-      <span>{resuming ? 'Finish this strategy' : 'Open this strategy'}</span>
+      <span>{resuming ? t('trade.wizard.finishTitle') : t('trade.wizard.openTitle')}</span>
       <span className="num text-[12px] font-normal text-ink-400">
         {w.base}
         {venuePair && ` · ${venuePair}`}
@@ -340,19 +366,18 @@ function WizardBody({
         {leaveArmed && step !== 'done' && (
           <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/[0.08] px-3 py-2 text-[12px] leading-relaxed text-amber-100">
             <span>
-              The rate is locked but not hedged — until the perp legs open you hold directional
-              exposure. The Positions page will show this and offer to finish the hedge.
+              {t('trade.wizard.leaveWarning')}
             </span>
             <span className="flex shrink-0 gap-2">
               <button type="button" className="btn !py-1 text-[11px]" onClick={closeWizard}>
-                Leave
+                {t('trade.wizard.leave')}
               </button>
               <button
                 type="button"
                 className="btn btn-primary !py-1 text-[11px]"
                 onClick={() => setLeaveArmed(false)}
               >
-                Stay
+                {t('trade.wizard.stay')}
               </button>
             </span>
           </div>
@@ -380,9 +405,9 @@ function WizardBody({
             <div className="flex flex-col gap-3">
               <StepOneReceipt book={book} hedged={hedged} />
               <button type="button" className="btn btn-primary w-full" onClick={continueToHedge}>
-                Rate locked
+                {t('trade.wizard.rateLocked')}
                 <Check size={14} aria-hidden />
-                — hedge the perps
+                {t('trade.wizard.hedgeSuffix')}
                 <ChevronRight size={14} aria-hidden />
               </button>
             </div>
@@ -391,6 +416,7 @@ function WizardBody({
               <BorosPairTicket
                 twoColumn
                 guided
+                hedge={hedgePlan}
                 active={step === 1}
                 onBusyChange={setExecuting}
                 onExecuted={recordExecution}
@@ -402,13 +428,12 @@ function WizardBody({
                         report can be dismissed, and copy pointing at something
                         no longer on screen reads as a bug. The fact that
                         survives either way is what continuing would cost. */}
-                    The rate legs are lopsided — {sig(residualSize)}
-                    {book.collateral ? ` ${book.collateral}` : ''} is unmatched. Continuing hedges
-                    only the size both legs share; the rest stays directional until you complete or
-                    close it.
+                    {t('trade.wizard.lopsided', {
+                      size: `${sig(residualSize)}${book.collateral ? ` ${book.collateral}` : ''}`,
+                    })}
                   </p>
                   <button type="button" className="btn btn-primary w-full" onClick={continueToHedge}>
-                    Continue anyway — hedge the perps
+                    {t('trade.wizard.continueAnyway')}
                     <ChevronRight size={14} aria-hidden />
                   </button>
                 </div>
@@ -420,9 +445,7 @@ function WizardBody({
                    and arming the intent size here was exactly the bug where
                    a one-leg book got a full-size "hedge". */
                 <p className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/[0.04] px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
-                  Only one side of the rate pair is on — that is directional exposure, not a locked
-                  spread. There is no shared size to hedge yet; complete the other leg, or close
-                  this one.
+                  {t('trade.wizard.oneSided')}
                 </p>
               )}
             </>
@@ -442,8 +465,7 @@ function WizardBody({
                 // wipe the user's edits — the exact bug the lastArmedHedge
                 // gate fixes — so say it instead and let them re-continue.
                 <p className="mb-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.04] px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
-                  The rate legs changed since this hedge was sized — go back to the rate legs and
-                  continue again to re-size it.
+                  {t('trade.wizard.rateChanged')}
                 </p>
               )}
             <PairTicket onExecuted={() => setStep('done')} />
@@ -453,7 +475,7 @@ function WizardBody({
                 className="mt-3 text-[11px] text-ink-400 underline decoration-dotted hover:text-ink-200"
                 onClick={() => setStep(1)}
               >
-                ‹ Back to the rate legs
+                {t('trade.wizard.back')}
               </button>
             )}
           </div>
@@ -463,9 +485,8 @@ function WizardBody({
         {step === 'done' && (
           <div className="flex flex-col gap-3">
             <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.05] px-3 py-2.5 text-[12.5px] leading-relaxed text-ink-100">
-              <span className="mr-2 inline-flex items-center gap-1 font-semibold text-emerald-400"><Check size={14} aria-hidden />Strategy submitted.</span>
-              The perp legs are executing — the deal view tracks their fills. Your position appears
-              on the Positions page, which watches all four legs from here on.
+              <span className="mr-2 inline-flex items-center gap-1 font-semibold text-emerald-400"><Check size={14} aria-hidden />{t('trade.wizard.submitted')}</span>
+              {t('trade.wizard.done')}
             </div>
             <button
               type="button"
@@ -475,7 +496,7 @@ function WizardBody({
                 onViewPositions?.();
               }}
             >
-              View my position
+              {t('trade.wizard.viewPosition')}
               <ArrowRight size={14} aria-hidden />
             </button>
             <button
@@ -483,7 +504,7 @@ function WizardBody({
               className="self-center text-[11px] text-ink-400 underline decoration-dotted hover:text-ink-200"
               onClick={closeWizard}
             >
-              close
+              {t('trade.wizard.close')}
             </button>
           </div>
         )}
@@ -507,6 +528,12 @@ function WizardBody({
  * after a completion the "last result" describes only the top-up.
  */
 function StepOneReceipt({ book, hedged }: { book: StepOneBook; hedged: number }) {
+  const { address } = useActiveWallet();
+  const context = useBorosPairContext(address, false);
+  const legName = (id: number): string | null => {
+    const row = [...(context.data?.markets ?? []), ...(context.data?.spreadMarkets ?? [])].find((m) => m.marketId === id);
+    return row ? marketName(row) : null;
+  };
   const synthLeg = (slot: SlotFill): BorosLegFill => ({
     marketId: slot.marketId,
     direction: slot.size > 0 ? 'long' : 'short',
@@ -517,9 +544,8 @@ function StepOneReceipt({ book, hedged }: { book: StepOneBook; hedged: number })
     failure: null,
   });
   const result: BorosPairResult = {
-    legA: synthLeg(book.a),
-    legB: synthLeg(book.b),
-    bothLegsSubmitted: true,
+    legs: book.spread.marketId !== 0 ? [synthLeg(book.spread)] : [synthLeg(book.a), synthLeg(book.b)],
+    allLegsSubmitted: true,
     hedgedSize: hedged,
     unhedgedSize: 0,
     unhedgedLeg: null,
@@ -534,6 +560,8 @@ function StepOneReceipt({ book, hedged }: { book: StepOneBook; hedged: number })
     <PairResultReport
       result={result}
       collateral={book.collateral}
+      legName={legName}
+      fee={book.soleClean ? book.fee : null}
       onComplete={() => {}}
       onRetry={() => {}}
     />
@@ -542,17 +570,18 @@ function StepOneReceipt({ book, hedged }: { book: StepOneBook; hedged: number })
 
 /** 1 ── 2 ── ✓, with the active step lit and finished steps checked. */
 function StepStrip({ step, locked }: { step: Step; locked: boolean }) {
+  const { t } = useTranslation();
   const items: { n: 1 | 2; label: string; venue: string; done: boolean; active: boolean }[] = [
     {
       n: 1,
-      label: 'Lock the rate',
+      label: t('trade.wizard.lockRate'),
       venue: 'Boros',
       done: locked || step === 2 || step === 'done',
       active: step === 1,
     },
     {
       n: 2,
-      label: 'Hedge the perps',
+      label: t('trade.wizard.hedgePerps'),
       venue: 'Gate CrossEx',
       done: step === 'done',
       active: step === 2,
@@ -592,8 +621,11 @@ function StepStrip({ step, locked }: { step: Step; locked: boolean }) {
               {it.label}
             </span>
             {/* The venue is the part that tells you WHICH book each step
-                touches; it was buried in the same 11px run as the verb. */}
-            <span className="truncate text-[10.5px] text-ink-500">{it.venue}</span>
+                touches. The current step's reads as loud as its verb: two
+                traders took step 1's Gate and Hyperliquid markets for perps. */}
+            <span className={`truncate ${it.active ? 'text-[12px] font-semibold text-cyan-300' : 'text-[10.5px] text-ink-500'}`}>
+              {t('trade.wizard.onVenue', { venue: it.venue })}
+            </span>
           </span>
         </li>
         </Fragment>

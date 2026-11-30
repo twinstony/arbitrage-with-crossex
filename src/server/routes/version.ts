@@ -4,7 +4,7 @@ import type { AppDeps } from '../app';
 import { TTL } from '../cache';
 import { refuse } from '../errorReply';
 import { LOCK_TEXT } from '../rebalanceJob';
-import { startUpdate, updateProgress } from '../updater';
+import { isUpdating, startUpdate, updateProgress } from '../updater';
 import { compareVersions, fetchLatestVersion, type RemoteVersion } from '../version';
 import { borosExecutionsPending } from './borosPair';
 
@@ -51,11 +51,19 @@ export function versionRoutes(deps: AppDeps) {
     app.get('/version/update/log', async (_req, reply) => reply.ok(updateProgress()));
 
     app.post('/version/update', async (_req, reply) => {
+      if (isUpdating()) {
+        return refuse(reply, {
+          code: 409,
+          category: 'validation',
+          message: 'An update is already running. Wait for it to finish.',
+          retryable: true,
+        });
+      }
       if ((deps.engine?.store.listPairs({ activeOnly: true }).length ?? 0) > 0) {
         return refuse(reply, {
           code: 409,
           category: 'validation',
-          message: 'a deal is still working — wait for it to finish, then update',
+          message: 'A deal is still running. Wait for it to finish, then update.',
           retryable: true,
         });
       }
@@ -63,7 +71,7 @@ export function versionRoutes(deps: AppDeps) {
         return refuse(reply, {
           code: 409,
           category: 'validation',
-          message: 'a rebalance is still running. Wait for it to finish, then update.',
+          message: 'A rebalance is still running. Wait for it to finish, then update.',
           retryable: true,
         });
       }
@@ -71,7 +79,7 @@ export function versionRoutes(deps: AppDeps) {
         return refuse(reply, {
           code: 409,
           category: 'validation',
-          message: `${LOCK_TEXT.moving} Wait for it to end, then update.`,
+          message: `${LOCK_TEXT.moving} Wait for it to finish, then update.`,
           retryable: true,
         });
       }
@@ -79,7 +87,7 @@ export function versionRoutes(deps: AppDeps) {
         return refuse(reply, {
           code: 409,
           category: 'validation',
-          message: 'a Boros order may still be settling — wait a few minutes, then update',
+          message: 'A Boros order may still be settling. Wait a few minutes, then update.',
           retryable: true,
         });
       }
@@ -87,20 +95,45 @@ export function versionRoutes(deps: AppDeps) {
         return refuse(reply, {
           code: 409,
           category: 'validation',
-          message: 'this is a source checkout, not an installed copy — update it with git',
+          message: 'This is a source checkout, not an installed copy. Update it with git.',
+          retryable: false,
+        });
+      }
+      if (deps.updateCheck?.disabled) {
+        return refuse(reply, {
+          code: 409,
+          category: 'validation',
+          message: 'In-app update is off on this install (UPDATE_CHECK=0). Update with the install command.',
           retryable: false,
         });
       }
 
       let pin: string | null = null;
       if (deps.updateCheck?.current && !deps.updateCheck.disabled) {
-        const { value } = await deps.cache.get('version:latest', TTL.version, () =>
-          fetchLatestVersion(fetchImpl),
-        );
-        pin = value?.commit ?? null;
+        const readCommit = async (): Promise<string | null> => {
+          const { value } = await deps.cache.get('version:latest', TTL.version, () =>
+            fetchLatestVersion(fetchImpl),
+          );
+          return value?.commit ?? null;
+        };
+        pin = await readCommit();
+        if (!pin) {
+          deps.cache.bust('version:latest');
+          pin = await readCommit();
+        }
+        if (!pin) {
+          deps.cache.bust('version:latest');
+          return refuse(reply, {
+            code: 409,
+            category: 'validation',
+            message:
+              'could not read the release commit from GitHub. Try again in a minute, or choose "Run it in my terminal".',
+            retryable: true,
+          });
+        }
       }
 
-      // Windows stages the installer to disk before the task is created, so
+      // Both platforms download the installer before the update starts, so
       // this can fail on a bad download — which belongs in the dialog the user
       // is looking at, not in a log they would have to go find.
       let logPath: string;
@@ -110,7 +143,7 @@ export function versionRoutes(deps: AppDeps) {
         return refuse(reply, {
           code: 409,
           category: 'validation',
-          message: `could not start the update: ${(err as Error).message}`,
+          message: `Could not start the update: ${(err as Error).message}`,
           retryable: true,
         });
       }

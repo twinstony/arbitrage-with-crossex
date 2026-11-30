@@ -1,6 +1,7 @@
+import { useTranslation } from 'react-i18next';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useCredentials, useDisclaimer, useOpenOrders, usePositions } from './api/queries';
-import { AccountHealthStrip } from './components/AccountHealthStrip';
+import { AccountStatusStrip } from './panels/accounts/AccountsUi';
 import { ActiveWalletChip } from './components/ActiveWalletChip';
 import { BorrowChip } from './components/BorrowChip';
 import { BrandMark } from './components/BrandMark';
@@ -39,8 +40,9 @@ const UserGuideModal = lazy(() =>
 );
 
 
-export default function App() {
-  const [settingsOpen, setSettingsOpen] = useState(false);
+export default function App({ settingsOpenOnMount = false }: { settingsOpenOnMount?: boolean } = {}) {
+  const { t } = useTranslation();
+  const [settingsOpen, setSettingsOpen] = useState(settingsOpenOnMount);
   const [settingsFocus, setSettingsFocus] = useState<SetupStep | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [guideSection, setGuideSection] = useState<string | undefined>(undefined);
@@ -91,7 +93,7 @@ export default function App() {
         sm
         tone="info"
         className="num"
-        title={`${orderCount} open order${orderCount === 1 ? '' : 's'}`}
+        title={t('app.openOrders', { count: orderCount })}
       >
         {orderCount}
       </Chip>
@@ -126,15 +128,15 @@ export default function App() {
   const guideButton = (
     <button
       type="button"
-      aria-label="User guide"
-      title="How to read the Opportunities scan and open a pair well"
+      aria-label={t('app.userGuide')}
+      title={t('app.userGuideTitle')}
       onClick={() => {
         markGuideHintDone();
         openGuide();
       }}
       className="hdr-ctl border-info/50 bg-transparent font-medium text-pastel-blue hover:bg-info/[0.16]"
     >
-      User guide
+      {t('app.userGuide')}
     </button>
   );
 
@@ -156,6 +158,17 @@ export default function App() {
     // its content.
     window.scrollTo({ top: 0 });
   };
+
+  // The header status and the Positions warning open Accounts.
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const id = (e as CustomEvent<unknown>).detail;
+      if (isTabId(id)) selectTab(id);
+    };
+    window.addEventListener('crossex:open-tab', onOpen);
+    return () => window.removeEventListener('crossex:open-tab', onOpen);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const finishSetup = () => {
     writeJson(SETUP_SHOWN_KEY, true);
@@ -183,12 +196,12 @@ export default function App() {
               {/* Unconfigured, /api/account 503s forever and the strip would
                   sit on its loading skeleton — hide it until keys exist. */}
               {!showsChecklist && (
-                <AccountHealthStrip>
+                <AccountStatusStrip>
                   {/* The borrow, on every tab: the Rebalance section lives on
                       Balances, and a trader on Positions would never learn
                       about it otherwise. */}
                   {isTrading && <BorrowChip onOpen={() => selectTab('balances')} />}
-                </AccountHealthStrip>
+                </AccountStatusStrip>
               )}
               {/* Row 1 is the account only — status, then settings. `ml-auto`
                   when the strip is hidden so they still sit right. */}
@@ -207,12 +220,12 @@ export default function App() {
                   right={stripActions}
                   tabs={[
                     // Forward-looking: what to put on next, then what is on.
-                    { id: 'opportunities', label: 'Opportunities', primary: true },
-                    { id: 'positions', label: 'Positions', primary: true },
-                    { id: 'balances', label: 'Balances' },
-                    { id: 'orders', label: 'Open Orders', badge: ordersBadge },
-                    { id: 'trades', label: 'Trades' },
-                    { id: 'fees', label: 'Fees' },
+                    { id: 'opportunities', label: t('app.tabs.opportunities'), primary: true },
+                    { id: 'positions', label: t('app.tabs.positions'), primary: true },
+                    { id: 'balances', label: t('app.tabs.accounts') },
+                    { id: 'orders', label: t('app.tabs.openOrders'), badge: ordersBadge },
+                    { id: 'trades', label: t('app.tabs.trades') },
+                    { id: 'fees', label: t('app.tabs.fees') },
                   ]}
                 />
               </div>
@@ -311,15 +324,16 @@ function SetupPrompt({ onOpen }: { onOpen: (step: SetupStep) => void }) {
 /** Opens the manual order-ticket drawer. Must render inside TradeFlowProvider. */
 function OrderTicketButton() {
   const flow = useTradeFlow();
+  const { t } = useTranslation();
   return (
     <button
       type="button"
-      aria-label="Order ticket"
-      title="Free-form Boros and CrossEx orders."
+      aria-label={t('app.orderTicket')}
+      title={t('app.orderTicketTitle')}
       onClick={flow.openRail}
       className="hdr-ctl border-ink-700 bg-ink-900 text-ink-300 hover:border-ink-500 hover:text-ink-100"
     >
-      Order ticket
+      {t('app.orderTicket')}
     </button>
   );
 }
@@ -333,10 +347,11 @@ function OrderTicketButton() {
 function OrderTicketDrawer() {
   const flow = useTradeFlow();
   const [busy, setBusy] = useState(false);
+  const { t } = useTranslation();
   return (
     <Drawer
       open={flow.railOpen}
-      title="Order ticket"
+      title={t('app.orderTicket')}
       locked={busy}
       onClose={flow.closeRail}
       widthClass="w-[560px]"

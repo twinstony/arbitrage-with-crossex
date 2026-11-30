@@ -227,6 +227,23 @@ describe('decide edges', () => {
     expect(ours.type).not.toBe('setMode'); // converges (re-places) instead
   });
 
+  it('a stopped deal names its unfilled rest as stopped, a halted one as blocked', () => {
+    const settled = [
+      order({ state: 'CLOSED', cumQty: '0.05', closeReason: 'cancelled', cancelRequested: 1 }),
+      hedgeOrder({ state: 'CLOSED', qty: '0.05', cumQty: '0.05', closeReason: 'filled' }),
+    ];
+    const stopped = pairRow({ mode: 'STOPPING' });
+    expect(decide(stopped, project(stopped, settled), 0, ctx)).toMatchObject({
+      type: 'finish',
+      report: { reason: 'stopped (unacquired residual 0.102 — not filled before the stop)' },
+    });
+    const halted = pairRow({ mode: 'STOPPING', haltReason: 'hedge failed 3x' });
+    expect(decide(halted, project(halted, settled), 0, ctx)).toMatchObject({
+      type: 'finish',
+      report: { reason: 'hedge failed 3x (unacquired residual 0.102 — below the venue minimum or blocked)' },
+    });
+  });
+
   it('a poc insta-cancel is NOT a STOP', () => {
     const pair = pairRow();
     const a = decide(
@@ -249,5 +266,42 @@ describe('decide edges', () => {
     const p = project(pair, [order({ state: 'CLOSED', cumQty: '0.05', closeReason: 'filled' })]);
     const a = decide(pair, p, 0, ctx);
     expect(a.type).toBe('idle'); // owes a hedge; must not widen the gap with a clip
+  });
+});
+
+describe('OPENING pauses acquisition while a failed hedge waits out its backoff', () => {
+  const backoff = { hedgeNotBefore: 5_000, hedgeRejectStreak: 1 };
+  const partlyFilled = (over?: Partial<OrderRow>): OrderRow => order({ state: 'OPEN', cumQty: '0.05', ...over });
+  const cancelled = (): OrderRow => partlyFilled({ state: 'CLOSED', closeReason: 'cancelled', cancelRequested: 1 });
+
+  it('cancels the resting maker', () => {
+    const pair = pairRow(backoff);
+    const maker = partlyFilled();
+    expect(decide(pair, project(pair, [maker]), 0, ctx)).toEqual({ type: 'cancel', order: maker });
+  });
+
+  it('re-sends the cancel while an unconfirmed one leaves the maker OPEN', () => {
+    const pair = pairRow(backoff);
+    const maker = partlyFilled({ cancelRequested: 1 });
+    expect(decide(pair, project(pair, [maker]), 0, ctx)).toEqual({ type: 'cancel', order: maker });
+  });
+
+  it('places no new maker once the old one is closed', () => {
+    const pair = pairRow(backoff);
+    expect(decide(pair, project(pair, [cancelled()]), 0, ctx)).toEqual({
+      type: 'idle',
+      reason: 'acquisition paused: hedge failed, waiting out its backoff',
+    });
+  });
+
+  it('sends the hedge first once the backoff is over', () => {
+    const pair = pairRow(backoff);
+    expect(decide(pair, project(pair, [cancelled()]), 5_000, ctx)).toEqual({
+      type: 'place',
+      leg: 'B',
+      kind: 'taker',
+      tif: 'ioc',
+      qty: '0.05',
+    });
   });
 });

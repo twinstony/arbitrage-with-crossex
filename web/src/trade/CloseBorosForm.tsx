@@ -17,17 +17,16 @@
  * at (`execApr`), the worst the bound allows (`worstApr`), and any depth
  * shortfall — so the form shows what the close will DO rather than what the
  * position currently IS.
- *
- * Each leg is its own request: the route takes one marketId, and a partial
- * failure must leave the other leg's outcome legible.
  */
 import { Check, ChevronRight } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import type { BorosPairRequest, BorosSimulatedLeg, StrategyLeg } from '../api/types';
-import { VenueIcon } from '../components/AssetIcon';
+import { useEffect, useMemo, useState } from 'react';
+import type { BorosLegFill, BorosPairRequest, BorosSimulatedLeg, StrategyLeg } from '../api/types';
+import { SpreadIcon, VenueIcon } from '../components/AssetIcon';
+import { fixedRateText } from '../components/FixedRate';
 import { SignedNumber } from '../components/SignedNumber';
 import { QueryError } from '../components/QueryError';
-import { knownRate } from '../lib/boros';
+import { daysToMaturity, knownRate } from '../lib/boros';
+import { spreadName } from '../lib/spread';
 import { fieldValue, fmtDateLocal, fmtPct, fmtTokenQty, fmtUsd, prettyVenue, sigGrouped } from '../lib/fmt';
 import { AffixedInput, EstimateCard, EstimateRow, LegCard, SlippageLine } from './PairTicketBits';
 import { FieldLabel } from './SymbolCombobox';
@@ -36,10 +35,42 @@ import {
   useBorosCancelAndClose,
   useBorosPairContext,
   useBorosPairSimulation,
+  useExecuteBorosPair,
 } from '../api/queries';
+import { Trans, useTranslation } from 'react-i18next';
 import { HoldToConfirmButton } from '../components/HoldToConfirmButton';
+import { uuid } from '../lib/uuid';
 import { useActiveWallet } from '../panels/trackedAddress';
 import { BorosLogInButton } from './BorosAgentSetup';
+import { localizeServerText } from '../i18n/serverMessages';
+
+const newOrderIds = (count: number): string[] => Array.from({ length: count }, (_, i) => `${i}-${uuid()}`);
+
+const WEI_DIGITS = 18;
+
+function toWei(n: number): bigint {
+  const [mantissa, exponent = '0'] = String(n).split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  const shift = WEI_DIGITS + Number(exponent) - fraction.length;
+  const digits = BigInt(whole + fraction);
+  return shift >= 0 ? digits * 10n ** BigInt(shift) : digits / 10n ** BigInt(-shift);
+}
+
+function fromWei(wei: bigint): number {
+  const digits = wei.toString().padStart(WEI_DIGITS + 1, '0');
+  return Number(`${digits.slice(0, -WEI_DIGITS)}.${digits.slice(-WEI_DIGITS)}`);
+}
+
+const ROUND_TRIP_DIGITS = 15;
+
+function sizeAtOrBelow(wei: bigint): number {
+  const drop = wei.toString().length - ROUND_TRIP_DIGITS;
+  if (drop <= 0) return fromWei(wei);
+  const unit = 10n ** BigInt(drop);
+  return fromWei((wei / unit) * unit);
+}
+
+type CloseLeg = StrategyLeg & { spreadVenues?: [string, string] | null };
 
 /** Used until the market's own deviation cap is known, or if it is degenerate. */
 const FALLBACK_SLIPPAGE_PCT = 1;
@@ -58,7 +89,7 @@ export function CloseBorosForm({
   onClosed,
   onDone,
 }: {
-  legs: StrategyLeg[];
+  legs: CloseLeg[];
   /**
    * What actually came off each market, so the caller can shrink a claim that
    * states an absolute size.
@@ -71,7 +102,10 @@ export function CloseBorosForm({
   onClosed?: (leg: StrategyLeg, filled: number) => void;
   onDone?: () => void;
 }) {
+  const { t } = useTranslation();
   const close = useBorosCancelAndClose();
+  const execute = useExecuteBorosPair();
+  const busy = close.isPending || execute.isPending;
   const agent = useBorosAgent();
   const { address, canTrade, loginLabel } = useActiveWallet();
   /**
@@ -95,26 +129,25 @@ export function CloseBorosForm({
    * dressed up: that is requested − filled, which is the same number only when
    * the request covered the whole venue position. */
   const [partial, setPartial] = useState<{ marketId: number; filled: number; left: number }[]>([]);
+  /** A refusal of the two-leg batch as a whole — one reason, said once. */
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [rest, setRest] = useState<{ marketId: number; wei: bigint }[] | null>(null);
 
   const closable = useMemo(() => legs.filter((l) => l.marketId !== undefined), [legs]);
-  /**
-   * ⚠ ONE size, TWO legs, ONE unit — or no close at all.
-   *
-   * The quote prices closable[0] and closable[1]; the run loop closes EVERY
-   * leg at the shared box number. A third leg would go out unquoted, and a
-   * USDT-margined leg beside an ETH-margined one would be sent the same raw
-   * number as two different quantities. Neither is a close the user was
-   * shown, so the form refuses and points at the legs table, where each leg
-   * closes on its own terms.
-   */
+  const pending = useMemo(() => closable.filter((l) => !done.some((d) => d.marketId === l.marketId)), [closable, done]);
   const collaterals = [...new Set(closable.map((l) => (l.collateral ?? '').toUpperCase()))];
-  const legsBlocked = closable.length > 2 || collaterals.length > 1;
-  const legsReason =
-    closable.length > 2
-      ? `This close spans ${closable.length} Boros legs, but one size can only be quoted and sent for two. Close them one at a time from the legs table.`
-      : `These legs are sized in different collateral (${collaterals.join(', ')}), so one size cannot apply to both. Close them one at a time from the legs table.`;
+  const legsBlocked = collaterals.length > 1;
+  const legsReason = t(closable.length > 2 ? 'pairTicket.closeBoros.legsReasonAll' : 'pairTicket.closeBoros.legsReasonBoth', { list: collaterals.join(', ') });
 
   const ctx = useBorosPairContext(address);
+  const rowOf = (marketId: number | undefined) =>
+    ctx.data?.markets.find((m) => m.marketId === marketId) ??
+    ctx.data?.spreadMarkets?.find((m) => m.marketId === marketId);
+  const spreadOf = (l: CloseLeg) => l.spreadVenues ?? rowOf(l.marketId)?.spreadVenues ?? null;
+  const venueLabel = (l: CloseLeg): string => {
+    const venues = spreadOf(l);
+    return venues ? spreadName(l.base, venues) : prettyVenue(l.venue);
+  };
   /**
    * Half the MARKET'S max rate deviation — the venue's own cap on how far one
    * trade may move the rate. A bound wider than the cap can never fill, and a
@@ -125,7 +158,7 @@ export function CloseBorosForm({
    */
   const seededSlipPct = (() => {
     const caps = closable
-      .map((l) => ctx.data?.markets.find((m) => m.marketId === l.marketId)?.maxRateDeviationApr)
+      .map((l) => rowOf(l.marketId)?.maxRateDeviationApr)
       .filter((v): v is number => typeof v === 'number' && v > 0);
     if (caps.length === 0) return FALLBACK_SLIPPAGE_PCT;
     const pct = (Math.min(...caps) / 2) * 100;
@@ -142,28 +175,29 @@ export function CloseBorosForm({
   const [slipOpen, setSlipOpen] = useState(false);
   const slipStr = slipEdited ?? String(seededSlipPct);
 
-  /**
-   * Size per market. Empty means "all of it", resolved against the leg CURRENT
-   * size rather than one captured when the dialog opened.
-   *
-   * ⚠ It used to seed the input from `notionalToken` in a lazy `useState`. That
-   * ran once, but the strategy feed refreshes every 30s and a leg's size drifts
-   * — so the seeded number could end up larger than the leg it came from, and
-   * the form rejected its own autofilled value as exceeding the maximum. An
-   * unset field cannot go stale.
-   */
-  /**
-   * ONE size for the whole close, not one per leg.
-   *
-   * The request already sends `min(...)` across the legs — two boxes could
-   * only ever disagree with what actually goes out — and a hedge is closed
-   * as a unit: taking 500 off one leg and 300 off the other leaves a naked
-   * 200 nobody asked for. The cap is the SMALLEST leg, for the same reason.
-   */
   const [sizeEdited, setSizeEdited] = useState<string | null>(null);
-  const maxCloseSize = closable.length
-    ? Math.min(...closable.map((l) => l.notionalToken ?? 0))
-    : 0;
+  const heldWei = (l: CloseLeg): bigint =>
+    rest?.find((r) => r.marketId === l.marketId)?.wei ?? toWei(l.notionalToken ?? 0);
+  const heldOf = (l: CloseLeg): number => fromWei(heldWei(l));
+  const wholeOf = (l: CloseLeg): number => {
+    const held = heldOf(l);
+    const open = Math.abs(rowOf(l.marketId)?.currentSize ?? 0);
+    return open > held && open - held <= open * 1e-12 ? open : held;
+  };
+  const maxCloseWei = (() => {
+    const byVenue = new Map<string, bigint>();
+    const add = (venue: string, wei: bigint) => byVenue.set(venue, (byVenue.get(venue) ?? 0n) + wei);
+    for (const l of pending) {
+      const wei = heldWei(l);
+      const signed = l.side === 'LONG' ? wei : -wei;
+      const venues = spreadOf(l);
+      add(venues?.[0] ?? l.venue, signed);
+      if (venues) add(venues[1], -signed);
+    }
+    const sizes = [...pending.map(heldWei), ...[...byVenue.values()].map((w) => (w < 0n ? -w : w))];
+    return sizes.reduce((max, w) => (w > max ? w : max), 0n);
+  })();
+  const maxCloseSize = fromWei(maxCloseWei);
   const shownSize = (): string => sizeEdited ?? fieldValue(maxCloseSize);
 
   const slipPct = Number(slipStr);
@@ -173,111 +207,83 @@ export function CloseBorosForm({
   const MAX_SLIP_PCT = 10;
   const slipInvalid = !Number.isFinite(slipPct) || slipPct <= 0 || slipPct > MAX_SLIP_PCT;
 
-  const sizeOf = (l: StrategyLeg): { value: number; invalid: boolean } => {
-    const raw = shownSize();
-    const n = Number(raw);
-    const open = l.notionalToken ?? 0;
-    // A relative tolerance: the shown value is rounded to 8 significant digits,
-    // so on a large leg the round-trip differs from `open` by more than any
-    // fixed epsilon would allow.
-    const eps = Math.max(1e-9, maxCloseSize * 1e-7);
-    return {
-      value: Math.min(n, open),
-      invalid: raw.trim() === '' || !Number.isFinite(n) || n <= 0 || n > maxCloseSize + eps,
-    };
+  const typedSize = Number(shownSize());
+  const closesAll = Number.isFinite(typedSize) && typedSize >= maxCloseSize - Math.max(1e-9, maxCloseSize * 1e-7);
+  const typedWei = Number.isFinite(typedSize) && typedSize > 0 ? toWei(typedSize) : 0n;
+  const sizeOf = (l: CloseLeg): number => {
+    if (closesAll) return wholeOf(l);
+    if (maxCloseWei === 0n) return 0;
+    return sizeAtOrBelow((heldWei(l) * typedWei) / maxCloseWei);
   };
-  const anySizeInvalid = closable.some((l) => sizeOf(l).invalid);
+  const anySizeInvalid =
+    shownSize().trim() === '' ||
+    !Number.isFinite(typedSize) ||
+    typedSize <= 0 ||
+    typedSize > maxCloseSize + Math.max(1e-9, maxCloseSize * 1e-7) ||
+    pending.some((l) => !(sizeOf(l) > 0));
 
-  /**
-   * Quote every leg in ONE simulation.
-   *
-   * The simulator is a two-leg shape, so a single close names the same market
-   * twice and asks for leg A only — `onlyLeg` sizes the other to zero. Closing
-   * reverses the position, so each leg's direction is the opposite of the one
-   * it holds.
-   */
   const closeDir = (l: StrategyLeg) => (l.side === 'LONG' ? ('short' as const) : ('long' as const));
-  const simReq: BorosPairRequest | null = useMemo(() => {
-    if (!address || closable.length === 0 || legsBlocked || slipInvalid || anySizeInvalid) return null;
-    const a = closable[0];
+  const closeReq: BorosPairRequest | null = useMemo(() => {
+    if (!address || pending.length === 0 || legsBlocked || slipInvalid || anySizeInvalid) return null;
     const slippageApr = slipPct / 100;
-
-    /**
-     * ⚠ A single close cannot name the same market for both legs.
-     *
-     * `pairEligibility` rejects that outright ("same market — a leg cannot
-     * offset itself"), and the route only walks the books once a pair is
-     * eligible. So the duplicate-market trick returned `book: null` for BOTH
-     * legs and every quote read "book unavailable / supports 0" no matter how
-     * deep the book actually was. Leg B has to be a real, eligible partner —
-     * any market sharing this one's collateral and maturity — and `onlyLeg`
-     * then sizes it to zero so it is quoted but never traded.
-     */
-    const self = ctx.data?.markets.find((m) => m.marketId === a.marketId);
-    const partner =
-      closable[1] ??
-      (self
-        ? ctx.data?.markets.find(
-            (m) =>
-              m.marketId !== self.marketId &&
-              m.tokenId === self.tokenId &&
-              m.maturity === self.maturity,
-          )
-        : undefined);
-    // No eligible partner ⇒ no quote is possible; say nothing rather than
-    // report a bogus "no depth".
-    if (!partner) return null;
-    const b = closable[1] ?? { marketId: partner.marketId, side: a.side } as StrategyLeg;
-
     return {
       address,
-      onlyLeg: closable.length === 1 ? 'A' : undefined,
-      legA: { marketId: a.marketId as number, direction: closeDir(a), slippageApr },
-      legB: { marketId: b.marketId as number, direction: closeDir(b), slippageApr },
-      // One size drives the pair, so a two-leg close quotes at the smaller of
-      // the two — the honest figure when the legs differ.
-      size: Math.min(...closable.map((l) => sizeOf(l).value)),
+      legs: pending.map((l) => ({
+        marketId: l.marketId as number,
+        direction: closeDir(l),
+        slippageApr,
+        size: sizeOf(l),
+      })),
       intent: 'close',
+      // A close IS the reduction the gate asks to have acknowledged.
+      opposingAcknowledged: true,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [address, closable, slipStr, sizeEdited, slipInvalid, anySizeInvalid, ctx.data]);
+  }, [address, pending, rest, slipStr, sizeEdited, slipInvalid, anySizeInvalid, ctx.data]);
+  const simReq = closeReq && pending.every((l) => rowOf(l.marketId)) ? closeReq : null;
 
   const sim = useBorosPairSimulation(simReq, simReq !== null);
+  // A replay key belongs to ONE intent: a different size or tolerance is a
+  // different order and must not be answered with the previous one's fills.
+  const [orderIds, setOrderIds] = useState(() => newOrderIds(closable.length));
+  useEffect(() => {
+    setOrderIds(newOrderIds(closable.length));
+  }, [slipStr, sizeEdited, rest, closable.length]);
+  const atomic = closable.length > 1;
   /** Boros refuses an order worth $10 or less, and the close cancels resting
    * orders before it prices anything — so letting it through costs those
-   * orders and closes nothing. Only this blocker: the quote is a synthetic
-   * pair, and its other blockers describe the zero-sized partner leg. */
-  const anyBelowMin = (sim.data?.gate.blockers ?? []).some(
-    (b) => b.code === 'below-min-order-value' && closable.some((l) => l.marketId === b.marketId),
-  );
-  const simLegFor = (i: number): BorosSimulatedLeg | null => {
-    const s = sim.data?.simulation;
-    if (!s) return null;
-    return i === 0 ? s.legA : s.legB;
-  };
+   * orders and closes nothing. */
+  const belowMinFor = (b: { code: string; marketId?: number }) =>
+    b.code === 'below-min-order-value' && closable.some((l) => l.marketId === b.marketId);
+  const gateBlockers = sim.data?.gate.blockers ?? [];
+  const anyBelowMin = gateBlockers.some(belowMinFor);
+  /** What stops the two-leg batch, beyond a leg under the venue minimum
+   * (which is said on its own leg). The server refuses on the same list. */
+  const batchBlockers = atomic ? gateBlockers.filter((b) => !belowMinFor(b)) : [];
+  const simLegFor = (l: StrategyLeg): BorosSimulatedLeg | null =>
+    sim.data?.simulation.legs?.find((q) => q.marketId === l.marketId) ?? null;
 
   /**
    * Estimated slippage: how far each leg's execution sits from its own mid,
    * worst leg first — a bound that clears the worst leg clears them all.
    * Per leg, never summed: a close is one rate per market, not a spread.
+   * The quote's own figure, off the mid the bound is anchored to — not a
+   * second reading against the context's mid, which polls on its own clock.
    */
   const estSlippageApr = ((): number | null => {
-    // A one-leg close quotes with a synthetic, zero-sized partner leg B
-    // purely to make the pair eligible — its slippage is not this close's.
-    const sim = simLegFor(0) ? (closable.length > 1 ? [simLegFor(0), simLegFor(1)] : [simLegFor(0)]) : [];
-    const gaps = sim
-      .map((leg) => {
-        if (!leg || leg.execApr === null) return null;
-        const mid = ctx.data?.markets.find((m) => m.marketId === leg.marketId)?.midApr;
-        return knownRate(mid) ? Math.abs(leg.execApr - mid) : null;
-      })
-      .filter((n): n is number => n !== null);
+    const gaps = closable
+      .map(simLegFor)
+      .map((leg) => leg?.estSlippageApr ?? null)
+      .filter((n): n is number => n !== null)
+      // A fill better than mid is no slippage, not a negative one.
+      .map((n) => Math.max(0, n));
     return gaps.length > 0 ? Math.max(...gaps) : null;
   })();
+  const unquoted = simReq === null && !ctx.isLoading && !legsBlocked && !slipInvalid && !anySizeInvalid;
 
 
   const agentBlocked = agent.isSuccess && !canTrade;
-  const agentReason = 'This build cannot close Boros legs. Close them in the Boros app.';
+  const agentReason = t('pairTicket.closeBoros.agentReason');
 
   const allDone = closable.length > 0 && done.length === closable.length;
   /**
@@ -294,18 +300,122 @@ export function CloseBorosForm({
   const residualYours = done.reduce((sum, d) => sum + d.yours, 0);
   const residualOthers = done.reduce((sum, d) => sum + d.others, 0);
 
+  /**
+   * One leg's venue answer, folded into the form's outcomes.
+   *
+   * ⚠ A 200 is NOT a close.
+   *
+   * Both routes answer 200 for "nothing to close" (no fill) and for a fill
+   * that fell short or was rejected at the venue (fill.failure). Reporting
+   * HTTP success as a closed position told the user their position was gone
+   * while it was still open — the worst possible lie on a trading surface.
+   * Read the outcome instead.
+   */
+  const settle = (
+    l: CloseLeg,
+    requested: number,
+    fill: BorosLegFill | null,
+    /** What the venue held when the close was sized, when the route says. */
+    openSize: number | undefined,
+    nothingClosed: string,
+  ): { marketId: number; wei: bigint; partial: boolean } | null => {
+    const id = l.marketId as number;
+    // The same tolerance the depth warning uses: a book that fully covers
+    // 419.5 answers 419.49999999, and calling that a shortfall reads as "no
+    // depth" on a market with plenty.
+    const dust = Math.max(1e-6, requested * 1e-6);
+    /**
+     * The venue client stamps EVERY short fill with an `insufficient-depth`
+     * failure, including one that took most of the size. That is a partial,
+     * not a failure: something came off and the remainder is what the second
+     * press must be armed with. Only a fill that took NOTHING, or failed for
+     * another reason, is a failure.
+     */
+    const partialFill =
+      fill !== null &&
+      fill.filledSize > 0 &&
+      fill.filledSize < requested - dust &&
+      (fill.failure === null || fill.failure.code === 'insufficient-depth');
+    if (fill?.failure && !partialFill) {
+      setFailed((prev) => [...prev, { marketId: id, message: fill.failure!.message }]);
+    } else if (!fill) {
+      setFailed((prev) => [...prev, { marketId: id, message: nothingClosed }]);
+    } else if (partialFill) {
+      // SHORT of what was asked: the book ran out inside the rate bound.
+      // The only outcome that leaves something for a second press — so it
+      // is also the only one that re-seeds the size, below, rather than
+      // leaving the original amount armed under a line saying it is done.
+      const filled = fill.filledSize;
+      const leftWei = toWei(requested) - toWei(filled);
+      setPartial((prev) => [...prev, { marketId: id, filled, left: fromWei(leftWei) }]);
+      onClosed?.(l, filled);
+      return { marketId: id, wei: leftWei, partial: true };
+    } else {
+      // Everything asked for came off. What the venue still holds splits
+      // in two, and only one half is somebody else's — worth SAYING,
+      // neither worth arming a second close over.
+      const filled = fill.filledSize;
+      const mine = l.notionalToken === undefined ? filled : heldOf(l);
+      // This card's own share that the user chose not to close.
+      const yours = Math.max(0, mine - filled);
+      // The rest of the venue leg, which other positions hold.
+      const others = Math.max(0, (openSize ?? mine) - mine);
+      setDone((prev) => [
+        ...prev,
+        { marketId: id, yours: yours > dust ? yours : 0, others: others > dust ? others : 0 },
+      ]);
+      onClosed?.(l, filled);
+      return null;
+    }
+    return { marketId: id, wei: toWei(requested), partial: false };
+  };
+
+  const rearm = (outcomes: ({ marketId: number; wei: bigint; partial: boolean } | null)[]) => {
+    const left = outcomes.filter((o) => o !== null);
+    if (!left.some((o) => o.partial)) return;
+    setRest(left.map(({ marketId, wei }) => ({ marketId, wei })));
+    setSizeEdited(null);
+  };
+
   const run = async () => {
     setFailed([]);
     setPartial([]);
+    setBatchError(null);
     if (legsBlocked) return;
-    for (const l of closable) {
+
+    if (atomic && closeReq) {
+      try {
+        const res = await execute.mutateAsync({
+          ...closeReq,
+          legs: closeReq.legs.map((leg, i) => ({ ...leg, clientOrderId: orderIds[closable.indexOf(pending[i])] })),
+        });
+        const fills = res.result.legs;
+        const reason = fills[0]?.failure?.message;
+        const refused = reason !== undefined && fills.every((f) => f.filledSize === 0 && f.failure?.message === reason);
+        if (refused) {
+          setBatchError(reason);
+        } else {
+          rearm(
+            pending.map((l, i) => {
+              const f = fills.find((x) => x.marketId === l.marketId) ?? null;
+              const sent = f === null || (f.filledSize === 0 && f.shortfallSize === 0 && f.failure === null) ? null : f;
+              const open = rowOf(l.marketId)?.currentSize;
+              return settle(l, closeReq.legs[i].size, sent, open === undefined ? undefined : Math.abs(open), t('pairTicket.closeBoros.noPositionToClose'));
+            }),
+          );
+        }
+        // An outcome the venue never confirmed keeps its ids: a second hold
+        // is answered from the server's memo instead of closing twice.
+        if (!fills.some((f) => f.failure?.code === 'unknown')) setOrderIds(newOrderIds(closable.length));
+      } catch (err) {
+        setBatchError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
+    for (const l of pending) {
       const id = l.marketId as number;
-      if (done.some((d) => d.marketId === id)) continue;
-      const requested = sizeOf(l).value;
-      // The same tolerance the depth warning uses: a book that fully covers
-      // 419.5 answers 419.49999999, and calling that a shortfall reads as "no
-      // depth" on a market with plenty.
-      const dust = Math.max(1e-6, requested * 1e-6);
+      const requested = sizeOf(l);
       try {
         const r = await close.mutateAsync({
           marketId: id,
@@ -313,71 +423,17 @@ export function CloseBorosForm({
           slippageApr: slipPct / 100,
           ...(address ? { address } : {}),
         });
-        /**
-         * ⚠ A 200 is NOT a close.
-         *
-         * The route answers 200 for "cancelled, nothing to close" (fill null)
-         * and for a fill that fell short or was rejected at the venue
-         * (fill.failure). Reporting HTTP success as a closed position told the
-         * user their position was gone while it was still open — the worst
-         * possible lie on a trading surface. Read the outcome instead.
-         */
-        /**
-         * The venue client stamps EVERY short fill with an
-         * `insufficient-depth` failure, including one that took most of the
-         * size. That is a partial, not a failure: something came off and the
-         * remainder is what the second press must be armed with. Only a fill
-         * that took NOTHING, or failed for another reason, is a failure.
-         */
-        const partialFill =
-          r.fill !== null &&
-          r.fill.filledSize > 0 &&
-          r.fill.filledSize < requested - dust &&
-          (r.fill.failure === null || r.fill.failure.code === 'insufficient-depth');
-        if (r.fill?.failure && !partialFill) {
-          setFailed((prev) => [...prev, { marketId: id, message: r.fill!.failure!.message }]);
-        } else if (!r.fill) {
-          setFailed((prev) => [
-            ...prev,
-            {
-              marketId: id,
-              message: r.cancelled
-                ? 'Resting orders were cancelled, but there was no open position to close.'
-                : 'Nothing was closed.',
-            },
-          ]);
-        } else if (partialFill) {
-          // SHORT of what was asked: the book ran out inside the rate bound.
-          // The only outcome that leaves something for a second press — so it
-          // is also the only one that re-seeds the size, below, rather than
-          // leaving the original amount armed under a line saying it is done.
-          const filled = r.fill!.filledSize;
-          const left = requested - filled;
-          setPartial((prev) => [...prev, { marketId: id, filled, left }]);
-          // Re-seed the shared box with what this leg still has open. With
-          // one size for both, the SMALLEST remainder is the one that can be
-          // closed on both legs — arming more would re-strand the other.
-          setSizeEdited((prev) => {
-            const n = Number(prev ?? '');
-            return Number.isFinite(n) && n > 0 ? fieldValue(Math.min(n, left)) : fieldValue(left);
-          });
-          onClosed?.(l, filled);
-        } else {
-          // Everything asked for came off. What the venue still holds splits
-          // in two, and only one half is somebody else's — worth SAYING,
-          // neither worth arming a second close over.
-          const filled = r.fill!.filledSize;
-          const mine = l.notionalToken ?? filled;
-          // This card's own share that the user chose not to close.
-          const yours = Math.max(0, mine - filled);
-          // The rest of the venue leg, which other positions hold.
-          const others = Math.max(0, (r.openSize ?? mine) - mine);
-          setDone((prev) => [
-            ...prev,
-            { marketId: id, yours: yours > dust ? yours : 0, others: others > dust ? others : 0 },
-          ]);
-          onClosed?.(l, filled);
-        }
+        rearm([
+          settle(
+            l,
+            requested,
+            r.fill,
+            r.openSize,
+            r.cancelled
+              ? t('pairTicket.closeBoros.cancelledNoPosition')
+              : t('pairTicket.closeBoros.nothingClosed'),
+          ),
+        ]);
       } catch (err) {
         setFailed((prev) => [
           ...prev,
@@ -388,7 +444,7 @@ export function CloseBorosForm({
   };
 
   if (closable.length === 0) {
-    return <p className="text-[12px] text-ink-400">No Boros legs on this position.</p>;
+    return <p className="text-[12px] text-ink-400">{t('pairTicket.closeBoros.noLegs')}</p>;
   }
 
   // A close that landed says so, and stays said until dismissed — the dialog
@@ -398,8 +454,7 @@ export function CloseBorosForm({
     return (
       <div className="flex flex-col gap-3">
         <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2.5 text-[12px] leading-relaxed text-emerald-300">
-          {closable.length === 1 ? 'Leg closed.' : `${closable.length} legs closed.`} The position is
-          re-reading from the venue now — the card updates on its own.
+          {t('pairTicket.closeBoros.closedDone', { count: closable.length })}
         </p>
         {/* The venue leg outliving the close is normal. Said plainly and NOT
             as an amber warning: nothing went wrong. But the two halves are
@@ -407,18 +462,16 @@ export function CloseBorosForm({
             like, the other is not theirs at all. */}
         {residualYours > 0 && (
           <p className="text-[11px] leading-relaxed text-ink-400">
-            {`${sigGrouped(residualYours)} ${unit}`} of this position is still open — you closed part of
-            it. Close the rest whenever you like.
+            {t('pairTicket.closeBoros.residualYours', { amount: `${sigGrouped(residualYours)} ${unit}` })}
           </p>
         )}
         {residualOthers > 0 && (
           <p className="text-[11px] leading-relaxed text-ink-400">
-            {`${sigGrouped(residualOthers)} ${unit}`} more is open on the venue — that is another
-            position's share of the same leg, not yours.
+            {t('pairTicket.closeBoros.residualOthers', { amount: `${sigGrouped(residualOthers)} ${unit}` })}
           </p>
         )}
         <button type="button" className="btn-primary w-full" onClick={onDone}>
-          Done
+          {t('common.done')}
         </button>
       </div>
     );
@@ -431,9 +484,9 @@ export function CloseBorosForm({
   const money = (n: number) =>
     inUsd ? <SignedNumber value={n * (px as number)} format={(v) => fmtUsd(v)} /> : <SignedNumber value={n} format={(v) => fmtTokenQty(v, unit0)} />;
   const nowSec = Date.now() / 1000;
-  const legFacts = closable.map((l, i) => {
-    const q = simLegFor(i);
-    const { value, invalid } = sizeOf(l);
+  const legFacts = closable.map((l) => {
+    const q = simLegFor(l);
+    const value = sizeOf(l);
     // PnL at the rate the book would actually give, over the leg's life:
     // (locked − exec) × size × years, signed by the side being closed.
     const years = l.maturity ? Math.max(0, l.maturity - nowSec) / 31_536_000 : null;
@@ -441,13 +494,20 @@ export function CloseBorosForm({
       q?.execApr != null && l.entryApr !== undefined && years !== null
         ? (l.side === 'LONG' ? q.execApr - l.entryApr : l.entryApr - q.execApr) * value * years
         : null;
-    return { l, q, value, invalid, estPnl };
+    return { l, q, value, estPnl };
   });
   const totalPnl = legFacts.some((f) => f.estPnl !== null)
     ? legFacts.reduce((s, f) => s + (f.estPnl ?? 0), 0)
     : null;
-  const sizeShown = Number(shownSize());
-  const flatAfter = Number.isFinite(sizeShown) && sizeShown >= maxCloseSize - Math.max(1e-9, maxCloseSize * 1e-7);
+  const atMax = closesAll;
+  // A leg this close holds only a SLICE of (a pair's share of a shared venue
+  // leg) never goes flat at the max: the rest of the leg stays open.
+  const sharedLeg = closable.some((l) => {
+    const open = Math.abs(rowOf(l.marketId)?.currentSize ?? 0);
+    return open > 0 ? wholeOf(l) < open : (l.share ?? 1) < 0.9995;
+  });
+  const flatAfter = atMax && !sharedLeg;
+  const soleSpread = closable.length === 1 ? spreadOf(closable[0]) : null;
 
   return (
     <div className="flex flex-col gap-4">
@@ -466,44 +526,51 @@ export function CloseBorosForm({
           and where the mark is now. */}
       <div className="flex flex-col gap-1.5">
         {closable.map((l) => {
-          const days = l.maturity ? Math.max(0, Math.round((l.maturity - nowSec) / 86_400)) : null;
+          const days = l.maturity ? daysToMaturity(l.maturity, nowSec) : null;
           return (
             <LegCard
               key={l.marketId}
               kind="Boros"
-              venue={prettyVenue(l.venue)}
+              venue={venueLabel(l)}
+              spreadVenues={spreadOf(l)}
               side={l.side}
-              sub={`${l.base}${l.maturity ? ` · ${fmtDateLocal(l.maturity)}` : ''}${days !== null ? ` · ${days}d` : ''}`}
+              sub={`${l.base}${l.maturity ? ` · ${fmtDateLocal(l.maturity)}` : ''}${days !== null ? ` · ${t('pairTicket.closeBoros.daysShort', { n: days })}` : ''}`}
               value={`${sigGrouped(l.notionalToken ?? 0)} ${l.collateral ?? ''}`}
               valueSub={
                 l.entryApr !== undefined || knownRate(l.markApr) ? (
                   <>
-                    {l.entryApr !== undefined ? `locked ${fmtPct(l.entryApr)}` : ''}
+                    {l.entryApr !== undefined ? t('pairTicket.closeBoros.locked', { rate: fixedRateText(t, l.side === 'SHORT' ? l.entryApr : -l.entryApr) }) : ''}
                     {l.entryApr !== undefined && knownRate(l.markApr) ? ' · ' : ''}
-                    {knownRate(l.markApr) ? `mark ${fmtPct(l.markApr)}` : ''}
+                    {knownRate(l.markApr) ? t('pairTicket.closeBoros.mark', { rate: fmtPct(l.markApr) }) : ''}
                   </>
                 ) : undefined
               }
             />
           );
         })}
+        {soleSpread && (
+          <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-400">
+            <Trans
+              i18nKey="pairTicket.closeBoros.leavesBundles"
+              values={{ a: prettyVenue(soleSpread[0]), b: prettyVenue(soleSpread[1]) }}
+              components={{ i0: <VenueIcon venue={soleSpread[0]} size={14} />, i1: <VenueIcon venue={soleSpread[1]} size={14} /> }}
+            />
+          </span>
+        )}
       </div>
 
-      {/* One size for the close, applied to both legs: they are one hedge,
-          and the request already sends the smaller of the two. Capped at the
-          smallest leg — past that the bigger leg would be left naked. */}
       <div className="flex flex-col gap-1.5">
         <div className="flex items-baseline justify-between gap-3">
-          <FieldLabel htmlFor="boros-close-size">{closable.length > 1 ? 'Close size · both legs' : 'Close size'}</FieldLabel>
+          <FieldLabel htmlFor="boros-close-size">{closable.length > 2 ? t('pairTicket.closeBoros.closeSizeAll') : closable.length > 1 ? t('pairTicket.closeBoros.closeSizeBoth') : t('pairTicket.closeBoros.closeSize')}</FieldLabel>
           {/* The ceiling, stated where the number is typed — and clickable.
               It was only discoverable by overshooting and reading an error. */}
           <button
             type="button"
             className="num text-[11px] text-ink-400 transition-colors hover:text-ink-100"
-            title={closable.length > 1 ? 'Close the whole position on both legs' : 'Close the whole position'}
+            title={closable.length > 1 ? t('pairTicket.closeBoros.closeWholeEvery') : t('pairTicket.closeBoros.closeWhole')}
             onClick={() => setSizeEdited(fieldValue(maxCloseSize))}
           >
-            max{' '}
+            {t('common.max')}{' '}
             <span className="text-link underline decoration-link/40 underline-offset-2">
               {`${sigGrouped(maxCloseSize)} ${unit0}`}
             </span>
@@ -516,33 +583,37 @@ export function CloseBorosForm({
             inputMode="decimal"
             value={shownSize()}
             onChange={(e) => setSizeEdited(e.target.value)}
-            aria-label="Close size, applied to both legs"
+            aria-label={t('pairTicket.closeBoros.sizeAria')}
           />
         </AffixedInput>
         {anySizeInvalid ? (
           <span className="text-[11px] text-rose-300">
-            size must be above 0 and at most {sigGrouped(maxCloseSize)} {unit0}
+            {t('pairTicket.closeBoros.sizeInvalid', { max: sigGrouped(maxCloseSize), unit: unit0 })}
           </span>
         ) : (
           <span className="text-[11px] text-ink-400">
             {flatAfter ? (
               closable.length > 1 ? (
-                <>
-                  whole pair · <span className="text-ink-200">flat after</span> on both markets
-                </>
+                <Trans
+                  i18nKey={closable.length > 2 ? 'pairTicket.closeBoros.wholePairAll' : 'pairTicket.closeBoros.wholePairBoth'}
+                  values={{ n: closable.length }}
+                  components={{ b: <span className="text-ink-200" /> }}
+                />
               ) : (
-                <>
-                  whole position · <span className="text-ink-200">flat after</span>
-                </>
+                <Trans i18nKey="pairTicket.closeBoros.wholePosition" components={{ b: <span className="text-ink-200" /> }} />
               )
+            ) : atMax ? (
+              <span title={t('pairTicket.closeBoros.sharedHint')}>
+                {t('pairTicket.closeBoros.sharedLabel')}
+              </span>
             ) : (
-              'partial close'
+              t('pairTicket.closeBoros.partialClose')
             )}
             {closable.length === 1 && (
               <>
                 {' · '}
-                <span title="The size is capped at what is open, so it can never cross past flat.">
-                  capped at open size
+                <span title={t('pairTicket.closeBoros.cappedHint')}>
+                  {t('pairTicket.closeBoros.capped')}
                 </span>
               </>
             )}
@@ -550,7 +621,7 @@ export function CloseBorosForm({
         )}
       </div>
 
-      {sim.isError && <QueryError title="Couldn’t quote this close" error={sim.error} onRetry={() => sim.refetch()} />}
+      {sim.isError && <QueryError title={t('pairTicket.closeBoros.quoteFailed')} error={sim.error} onRetry={() => sim.refetch()} />}
       <EstimateCard
         dataUpdatedAt={sim.dataUpdatedAt}
         estimating={sim.isPlaceholderData || (sim.isFetching && !sim.data)}
@@ -560,8 +631,8 @@ export function CloseBorosForm({
             time to maturity, before the fee — summed over the legs. */}
         <div className="flex items-end justify-between gap-3">
           <div className="flex flex-col">
-            <span className="text-[12.5px] text-ink-50">Est. PnL</span>
-            <span className="text-[11px] text-ink-400">before fee</span>
+            <span className="text-[12.5px] text-ink-50">{t('pairTicket.closeBoros.estPnl')}</span>
+            <span className="text-[11px] text-ink-400">{t('pairTicket.closeBoros.beforeFee')}</span>
           </div>
           <span className="num text-lg font-semibold">
             {totalPnl !== null ? money(totalPnl) : <span className="text-ink-500">—</span>}
@@ -584,37 +655,35 @@ export function CloseBorosForm({
             const part = partial.find((x) => x.marketId === id);
             const finished = done.find((d) => d.marketId === id);
             const q = f.q;
-            const prefix = closable.length > 1 ? `${prettyVenue(f.l.venue)}: ` : '';
+            const prefix = closable.length > 1 ? `${venueLabel(f.l)}: ` : '';
             return (
               <>
                 {finished && (
                   <span className="text-[11px] text-ink-400">
-                    {prefix}This leg is closed; it will not be sent again.
-                    {finished.yours > 0 && ` ${sigGrouped(finished.yours)} ${unit} of it is still open — you closed part.`}
+                    {finished.yours > 0
+                      ? t('pairTicket.closeBoros.legClosedYours', { prefix, amount: `${sigGrouped(finished.yours)} ${unit}` })
+                      : t('pairTicket.closeBoros.legClosed', { prefix })}
                   </span>
                 )}
                 {/* The server's own words — a copy here could disagree at the boundary. */}
-                {!finished && belowMin && <span className="text-[11px] text-rose-400">{prefix}{belowMin.message}</span>}
+                {!finished && belowMin && <span className="text-[11px] text-rose-400">{prefix}{localizeServerText(belowMin.message)}</span>}
                 {/* A dust residual is not a shortfall: the walk returns sizes
                     like 419.49999999 for a book that fully covers 419.5, and
                     warning on that reads as "no depth" on a market that has
                     plenty. */}
                 {!finished && q && q.shortfallSize > Math.max(1e-6, f.value * 1e-6) && (
                   <span className="text-[11px] text-amber-400/90">
-                    {prefix}the book only supports {sigGrouped(q.estFillSize)} {unit} of this size — it
-                    will fill short
+                    {t('pairTicket.closeBoros.bookShort', { prefix, amount: sigGrouped(q.estFillSize), unit })}
                   </span>
                 )}
                 {!finished && q && q.bookStatus === 'unavailable' && (
                   <span className="text-[11px] text-amber-400/90">
-                    {prefix}order book unavailable — no rate can be quoted for this leg
+                    {t('pairTicket.closeBoros.bookUnavailable', { prefix })}
                   </span>
                 )}
                 {part && (
                   <span className="text-[11px] text-amber-400/90">
-                    {prefix}filled {sigGrouped(part.filled)} {unit} — {sigGrouped(part.left)} {unit} of what
-                    you asked for is still open. The size above is set to what is left; close again
-                    to finish it.
+                    {t('pairTicket.closeBoros.partFilled', { prefix, filled: sigGrouped(part.filled), left: sigGrouped(part.left), unit })}
                   </span>
                 )}
                 {err && <span className="text-[11px] text-rose-400">{prefix}{err.message}</span>}
@@ -622,7 +691,7 @@ export function CloseBorosForm({
             );
           };
           const rateOf = (q: BorosSimulatedLeg | null) =>
-            q?.execApr != null ? fmtPct(q.execApr) : sim.isFetching ? 'quoting…' : '—';
+            q?.execApr != null ? fmtPct(q.execApr) : sim.isFetching ? t('pairTicket.closeBoros.quoting') : '—';
           const feeOf = (q: BorosSimulatedLeg | null, unit: string) =>
             q?.takerFeeCost !== undefined ? (
               <span className="text-guava">
@@ -636,16 +705,16 @@ export function CloseBorosForm({
             return (
               <div className="flex flex-col gap-1.5 border-t border-ink-800/80 pt-2">
                 <EstimateRow
-                  label="Est. rate"
-                  title="Market order after cancelling any resting orders on this market"
+                  label={t('pairTicket.closeBoros.estRate')}
+                  title={t('pairTicket.closeBoros.estRateHint')}
                   value={rateOf(f.q)}
                 />
                 {/* The taker fee THIS order pays, from the simulation: rate ×
                     size × years to maturity. Settlement fees are not here —
                     a close ends the settlements that would have paid them. */}
                 <EstimateRow
-                  label="Est. fee"
-                  title="Boros taker fee on this order: rate × size × time to maturity"
+                  label={t('pairTicket.closeBoros.estFee')}
+                  title={t('pairTicket.closeBoros.estFeeHint')}
                   value={feeOf(f.q, f.l.collateral ?? '')}
                 />
                 {noticeFor(f)}
@@ -657,24 +726,29 @@ export function CloseBorosForm({
               <table className="w-full">
                 <thead>
                   <tr className="text-[12px] font-normal text-ink-300">
-                    <th className="pb-1 text-left font-medium">leg</th>
-                    <th className="pb-1 text-right font-medium">est rate</th>
-                    <th className="pb-1 text-right font-medium">pnl</th>
-                    <th className="pb-1 text-right font-medium">est fee</th>
+                    <th className="pb-1 text-left font-medium">{t('common.position')}</th>
+                    <th className="pb-1 text-right font-medium">{t('pairTicket.closeBoros.colRate')}</th>
+                    <th className="pb-1 text-right font-medium">{t('pairTicket.closeBoros.colPnl')}</th>
+                    <th className="pb-1 text-right font-medium">{t('pairTicket.preview.estFee')}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {legFacts.map((f) => {
                     const id = f.l.marketId as number;
                     const finished = done.find((d) => d.marketId === id);
+                    const venues = spreadOf(f.l);
                     return (
                       <tr key={id} className="border-t border-ink-800/80">
                         <td className="py-1.5 text-[12px] text-ink-50">
                           <span className="inline-flex items-center gap-1.5">
-                            <VenueIcon venue={f.l.venue} size={14} />
-                            {prettyVenue(f.l.venue)}
+                            {venues ? (
+                              <SpreadIcon venues={venues} size={14} />
+                            ) : (
+                              <VenueIcon venue={f.l.venue} size={14} />
+                            )}
+                            {venueLabel(f.l)}
                           </span>
-                          {finished && <span className="ml-1.5 inline-flex items-center gap-1 text-[11px] text-emerald-300">closed<Check size={12} aria-hidden /></span>}
+                          {finished && <span className="ml-1.5 inline-flex items-center gap-1 text-[11px] text-emerald-300">{t('pairTicket.closeBoros.closedTag')}<Check size={12} aria-hidden /></span>}
                         </td>
                         <td className="num py-1.5 text-right text-[12.5px] text-ink-50">{rateOf(f.q)}</td>
                         <td className="num py-1.5 text-right text-[12px]">
@@ -691,6 +765,14 @@ export function CloseBorosForm({
                   {noticeFor(f)}
                 </span>
               ))}
+              {/* What stops the batch as a whole — the server's own words,
+                  the same list it will refuse on. */}
+              {batchBlockers.map((b) => (
+                <span key={`${b.code}-${b.marketId ?? ''}`} className="text-[11px] text-rose-400">
+                  {localizeServerText(b.message)}
+                </span>
+              ))}
+              {batchError && <span className="text-[11px] text-rose-400">{batchError}</span>}
             </div>
           );
         })()}
@@ -709,10 +791,10 @@ export function CloseBorosForm({
             value={slipStr}
             onChange={setSlipEdited}
             invalid={slipInvalid}
-            invalidText={`slippage must be in (0, ${MAX_SLIP_PCT}]`}
-            inputAriaLabel="Close slippage tolerance, APR percent"
-            title="The worst APR this close accepts, per leg. A close that misses it leaves the position open."
-            hint="Max rate this close will accept. A wider tolerance may be needed for a large size or a thin book."
+            invalidText={t('pairTicket.closeBoros.slipInvalid', { max: MAX_SLIP_PCT })}
+            inputAriaLabel={t('pairTicket.closeBoros.slipAria')}
+            title={t('pairTicket.closeBoros.slipTitle')}
+            hint={t('trade.close.bandHint')}
           />
         </div>
       </EstimateCard>
@@ -724,26 +806,47 @@ export function CloseBorosForm({
         <HoldToConfirmButton
           tone="red"
           // No quote, no close: a hold with the numbers blank sends a bound
-          // nothing on screen describes.
-          disabled={close.isPending || slipInvalid || anySizeInvalid || agentBlocked || legsBlocked || sim.isError || (simReq !== null && !sim.data) || anyBelowMin}
+          // nothing on screen describes. That covers the moment the markets
+          // are still loading; a leg that CAN have no quote says so below.
+          disabled={
+            busy ||
+            slipInvalid ||
+            anySizeInvalid ||
+            agentBlocked ||
+            legsBlocked ||
+            sim.isError ||
+            ctx.isLoading ||
+            (simReq !== null && !sim.data) ||
+            anyBelowMin ||
+            batchBlockers.length > 0
+          }
           onConfirm={run}
           className="w-full"
         >
-          {close.isPending ? (
-            'Closing…'
+          {busy ? (
+            t('pairTicket.closeBoros.closing')
           ) : (
             <>
-              {`Close ${closable.length === 1 ? 'leg' : `${closable.length} legs`}`}
+              {t('pairTicket.closeBoros.closeLegs', { count: closable.length })}
               <ChevronRight size={14} aria-hidden />
             </>
           )}
         </HoldToConfirmButton>
         )}
+        {!loginLabel && unquoted && (
+          <p className="text-[11px] leading-relaxed text-amber-400/90">
+            {t('pairTicket.closeBoros.unquoted', { slip: slipStr })}
+          </p>
+        )}
         {!loginLabel && (
           <p className="text-[11px] leading-relaxed text-ink-400">
             {closable.length === 1
-              ? 'Cancels resting orders, then sends 1 market order. The perp stays open.'
-              : `Cancels resting orders, then sends ${closable.length} market orders. Size is capped at the open size.`}
+              ? t(soleSpread ? 'pairTicket.closeBoros.footOnePerps' : 'pairTicket.closeBoros.footOnePerp')
+              : pending.length < closable.length
+                ? t('pairTicket.closeBoros.footLeft', { count: pending.length })
+                : closable.length > 2
+                  ? t('pairTicket.closeBoros.footAll', { n: closable.length })
+                  : t('pairTicket.closeBoros.footBoth')}
           </p>
         )}
       </div>

@@ -48,7 +48,7 @@ describe('shared pair sizing', () => {
 
     expect(r.map((l) => l.qty)).toEqual(['2.529', '2.529']);
     expect(codes(r)).not.toContain('pair-qty-mismatch');
-    expect(warnings(r)).toContain('size set to 2.529 (was 2.5296) so both legs trade the same amount');
+    expect(warnings(r)).toContain('Size set to 2.529 (was 2.5296) so both legs trade the same amount');
   });
 
   it('coin-sized pair sizes with no reference price, and skips the min-notional check', async () => {
@@ -106,8 +106,8 @@ describe('shared pair sizing', () => {
 
     const first = r.map((l) => l.violations.find((v) => v.code === 'pair-qty-mismatch')?.message);
     expect(first).toEqual([
-      'pair legs are sized differently — one in coins, one in dollars; size both the same way',
-      'pair legs are sized differently — one in coins, one in dollars; size both the same way',
+      'Pair legs are sized differently: one in coins, one in dollars. Size both the same way.',
+      'Pair legs are sized differently: one in coins, one in dollars. Size both the same way.',
     ]);
     expect(messages(r).some((m) => m.startsWith('pair sizing:'))).toBe(false);
   });
@@ -169,5 +169,24 @@ describe('shared pair sizing', () => {
 
     expect(r.map((l) => l.qty)).toEqual(['', '']);
     expect(codes(r)).toEqual(['ref-price-unavailable', 'ref-price-unavailable']);
+  });
+});
+
+describe('POC limit price', () => {
+  // A POC price rests, so it snaps AWAY from crossing; a nearest snap can land a
+  // BUY on the ask. 65000.06 → BUY 65000 (nearest 65000.1); 65000.04 → SELL
+  // 65000.1 (nearest 65000).
+  it('snaps a resting price directionally, not to the nearest tick', async () => {
+    const clients = fakeClients([rule(GATE, '0.001'), rule(OKX, '0.0001')]);
+    const r = await resolveActions(
+      clients,
+      [
+        { kind: 'open-limit', symbol: GATE, side: 'BUY', qty: '0.01', price: '65000.06', tif: 'POC' },
+        { kind: 'open-limit', symbol: OKX, side: 'SELL', qty: '0.01', price: '65000.04', tif: 'POC' },
+      ],
+      { mode: 'execute' },
+    );
+
+    expect(r.map((l) => l.price)).toEqual(['65000', '65000.1']);
   });
 });

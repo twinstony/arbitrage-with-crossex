@@ -47,13 +47,12 @@ const pairClose = (id: string) =>
     headers: HOST,
     payload: {
       address: ADDRESS,
-      legA: { marketId: HL, direction: 'short', slippageApr: 0.0025 },
-      legB: { marketId: BN, direction: 'long', slippageApr: 0.0025 },
-      size: 75_000,
+      legs: [
+        { marketId: HL, direction: 'short', slippageApr: 0.0025, size: 75_000, clientOrderId: `${id}-a` },
+        { marketId: BN, direction: 'long', slippageApr: 0.0025, size: 75_000, clientOrderId: `${id}-b` },
+      ],
       intent: 'close',
       opposingAcknowledged: true,
-      clientOrderIdA: `${id}-a`,
-      clientOrderIdB: `${id}-b`,
     },
   });
 
@@ -65,20 +64,20 @@ const bothHeld = (): Record<string, unknown> => ({
   ]),
 });
 
-const target = (id: string) =>
+/** A pair close of part of what is held: reducing, so it guards its markets. */
+const partialClose = (id: string) =>
   app!.inject({
     method: 'POST',
     url: '/api/boros/pair/execute',
     headers: HOST,
     payload: {
       address: ADDRESS,
-      legA: { marketId: HL, direction: 'long', slippageApr: 0.0025 },
-      legB: { marketId: BN, direction: 'short', slippageApr: 0.0025 },
-      size: 50_000,
-      intent: 'target',
+      legs: [
+        { marketId: HL, direction: 'short', slippageApr: 0.0025, size: 25_000, clientOrderId: `${id}-a` },
+        { marketId: BN, direction: 'long', slippageApr: 0.0025, size: 25_000, clientOrderId: `${id}-b` },
+      ],
+      intent: 'close',
       opposingAcknowledged: true,
-      clientOrderIdA: `${id}-a`,
-      clientOrderIdB: `${id}-b`,
     },
   });
 
@@ -199,7 +198,7 @@ describe('cancel-and-close guards', () => {
     expect(calls).toEqual(['cancel', 'close']);
   });
 
-  it('a reducing target waits for a running close on its market', async () => {
+  it('a partial pair close waits for a running close on its market', async () => {
     const calls: string[] = [];
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
@@ -217,9 +216,9 @@ describe('cancel-and-close guards', () => {
 
     const single = close({ clientOrderId: 'coid-target-one' });
     await closing;
-    const reduce = await target('coid-target-wait');
+    const reduce = await partialClose('coid-partial-wait');
     expect(reduce.statusCode).toBe(409);
-    expect(reduce.json().error.message).toBe('An order on this market is already running.');
+    expect(reduce.json().error.message).toBe('A close on this market is already running.');
 
     release();
     expect((await single).statusCode).toBe(200);
@@ -250,12 +249,11 @@ describe('cancel-and-close guards', () => {
       headers: HOST,
       payload: {
         address: ADDRESS,
-        legA: { marketId: HL, direction: 'long', slippageApr: 0.0025 },
-        legB: { marketId: BN, direction: 'short', slippageApr: 0.0025 },
-        size: 1_000,
+        legs: [
+          { marketId: HL, direction: 'long', slippageApr: 0.0025, size: 1_000, clientOrderId: 'coid-open-wait-a' },
+          { marketId: BN, direction: 'short', slippageApr: 0.0025, size: 1_000, clientOrderId: 'coid-open-wait-b' },
+        ],
         intent: 'open',
-        clientOrderIdA: 'coid-open-wait-a',
-        clientOrderIdB: 'coid-open-wait-b',
       },
     });
     const pair = await pairClose('coid-open-close');
@@ -270,7 +268,7 @@ describe('cancel-and-close guards', () => {
     expect(calls).toEqual(['cancel', 'close']);
   });
 
-  it('a reducing target holds its markets until its orders land', async () => {
+  it('a partial pair close holds its markets until its orders land', async () => {
     const calls: string[] = [];
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
@@ -289,7 +287,7 @@ describe('cancel-and-close guards', () => {
       }),
     });
 
-    const reduce = target('coid-target-hold');
+    const reduce = partialClose('coid-partial-hold');
     await Promise.race([placing, reduce]);
     const single = await close({ clientOrderId: 'coid-target-two' });
     expect(single.statusCode).toBe(409);
@@ -325,12 +323,11 @@ describe('cancel-and-close guards', () => {
       headers: HOST,
       payload: {
         address: ADDRESS,
-        legA: { marketId: HL, direction: 'long', slippageApr: 0.0025 },
-        legB: { marketId: BN, direction: 'short', slippageApr: 0.01 },
-        size: 1_000,
+        legs: [
+          { marketId: HL, direction: 'long', slippageApr: 0.0025, size: 1_000, clientOrderId: 'coid-add-a' },
+          { marketId: BN, direction: 'short', slippageApr: 0.01, size: 1_000, clientOrderId: 'coid-add-b' },
+        ],
         intent: 'open',
-        clientOrderIdA: 'coid-add-a',
-        clientOrderIdB: 'coid-add-b',
       },
     });
     await Promise.race([placing, add]);
@@ -373,7 +370,7 @@ describe('agent approval on-chain', () => {
     });
     const res = await close({ clientOrderId: 'coid-unapproved' });
     expect(res.statusCode).toBeGreaterThanOrEqual(400);
-    expect(res.json().error.message).toMatch(/not approved on-chain/);
+    expect(res.json().error.message).toMatch(/login was rejected or revoked/);
     expect(calls).toEqual([]);
   });
 

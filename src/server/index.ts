@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici';
 import fastifyStatic from '@fastify/static';
-import { fetchBorosMarkets, resolveBorosFetch, setClientTagContext } from '../core/boros/client';
+import { fetchBorosMarkets, resolveBorosFetch, resolveCollateralPricesUsd, setClientTagContext } from '../core/boros/client';
 import { makeClientsIfConfigured, requireClients, type Clients } from '../core/clients';
 import { Store } from '../engine/db';
 import { startLoop, type LoopDeps } from '../engine/loop';
@@ -18,12 +18,13 @@ import { gateVenue } from '../engine/venueGate';
 import type { Clock, VenuePort } from '../engine/types';
 import { buildApp } from './app';
 import { readBorosAgentConfig } from './borosAgent';
-import { makeBorosApiOrderClient, USD_TOKEN_ID } from '../core/boros/borosApi';
+import { makeBorosApiOrderClient } from '../core/boros/borosApi';
 import type { BorosOrderClient } from '../core/boros/orders';
 import { TtlCache, TTL } from './cache';
 import { readOrCreateApiToken } from './authToken';
 import { panelExitMode, readNotifyConfig, startOpportunityScanner } from './notify/scanner';
 import { makePositionsReader } from './notify/positions';
+import { startSettlementCarry } from './notify/settlementCarry';
 import { scanOpportunities } from './routes/opportunities';
 import { InterestFile } from './interestLedger';
 import { JobFile, TransferFile } from './rebalanceJob';
@@ -34,7 +35,7 @@ import { createTelegramLink } from './telegram/link';
 import { TelegramStatus } from './telegram/status';
 import { createRollProbe } from './telegram/rollProbe';
 import { createTelegramSync, readTriggerCoins } from './telegram/sync';
-import { createAssetViewBuilder } from './routes/assetView';
+import { assetViewBuilderFor } from './routes/assetView';
 import { configuredRoot, createPairPricer } from './routes/borosPair';
 import { readInstallInfo, readLocalVersion } from './version';
 
@@ -130,7 +131,7 @@ let loopDeps: LoopDeps | undefined;
       }
       const inflight = [...status.entries()].filter(([, s]) => s === 'executing').map(([id]) => id);
       if (inflight.length) {
-        const msg = `legacy basket(s) were mid-flight at upgrade: ${inflight.join(', ')} — check Gate open orders/positions manually (the retired engine cannot reconcile them)`;
+        const msg = `Some old orders were open during the upgrade: ${inflight.join(', ')}. Check open orders and positions on Gate by hand.`;
         console.error(`⚠️  ${msg}`);
         store.alert('error', null, msg, Date.now(), { once: true });
       }
@@ -171,12 +172,13 @@ try {
         return value.find((m) => m.marketId === marketId)?.tokenId;
       },
       // Same cached read, so an order that has to top its own gas up costs no
-      // extra upstream traffic.
-      usdMarketId: async () => {
+      // extra upstream traffic. The top-up is paid in the traded market's own
+      // collateral, so its dollars are converted at that token's price.
+      collateralPriceUsd: async (tokenId) => {
         const { value } = await cache.get('boros:markets', TTL.boros, () =>
           fetchBorosMarkets(resolveBorosFetch()),
         );
-        return value.find((m) => m.tokenId === USD_TOKEN_ID)?.marketId;
+        return resolveCollateralPricesUsd(value).get(tokenId) ?? null;
       },
     });
     console.log(
@@ -194,7 +196,6 @@ const telegramBot = createBotClient({
   wallet: configuredRoot,
 });
 const telegramStatus = new TelegramStatus();
-let assetViewBuilder: ReturnType<typeof createAssetViewBuilder> | null = null;
 let pairPricer: ReturnType<typeof createPairPricer> | null = null;
 const telegramSync = createTelegramSync({
   dataDir,
@@ -203,7 +204,7 @@ const telegramSync = createTelegramSync({
   readCoins: () => readTriggerCoins({ cache, getClients }),
   probeRolls: createRollProbe({
     borosAddress: configuredRoot,
-    buildAssetView: (params) => (assetViewBuilder ??= createAssetViewBuilder(appDeps))(params),
+    buildAssetView: (params) => assetViewBuilderFor(appDeps)(params),
     loadMarkets: (fresh) => (pairPricer ??= createPairPricer(appDeps)).loadMarkets(fresh),
     price: (body, fresh) => (pairPricer ??= createPairPricer(appDeps)).priceRequest(body, fresh),
     now: Date.now,
@@ -340,6 +341,9 @@ app
           `every ${Math.round(notifyConfig.intervalMs / 1000)}s`,
       );
     }
+    // 💰 结算播报：每 8h 把 Boros 结算与 CrossEx 同期资金费/手续费合并成一条
+    // fwalert 推送。模块自己读 env（SETTLEMENT_CARRY_ENABLED，默认 off）。
+    startSettlementCarry();
     void telegramLink.settled().then(() => telegramSync.start());
 
     const shown = host === '127.0.0.1' ? 'localhost' : host;

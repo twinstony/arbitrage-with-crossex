@@ -3,6 +3,324 @@
 Only substantial releases are listed here — each one bumps `version.json` (which is what the
 in-app update check compares against).
 
+## 1.7.9 — 2026-11-10
+
+TLDR: The terminal suggests a Boros liquidation buffer and says how much margin to add. A Boros
+pair order fills whole or does not send. Rebalance shows price impact apart from the fee.
+
+- **Suggested Boros liquidation buffer.** The terminal suggests that a Boros position liquidates
+  no closer than 5% APR from the mark rate. Fixed Rate Pairs has a new `Liq. APR` column, with the
+  mark rate under the locked rate. A position closer than the suggestion turns amber and shows
+  `Suggested` with the rate. The `Add Boros margin` chip gives the deposit that reaches it, one
+  amount per Boros margin account. This is a suggestion. The terminal blocks nothing.
+- **The pair ticket shows margin before you send.** The ticket lists Liquidation APR, Margin
+  usage, Suggested top-up amount, Trade fee and Slippage. Position and Available margin show
+  before → after above the size box. A slider sets the size as a share of the max size.
+- **A Boros pair order fills whole or does not send.** Before, an order could fill in part and
+  leave the two markets at different sizes. Now the ticket blocks a size that the book cannot
+  fill whole. The button names the reason: Insufficient liquidity, Slippage above max, Executed
+  rate out of range, Insufficient margin or Order too small. `Max fillable size` sets the largest
+  size that fills whole, in one click.
+- **Orders stay inside the rate range Boros accepts.** Before, a wide max slippage could put the
+  order's rate limit outside that range, and Boros refused the order. Now the limit is the nearer
+  of your max slippage and the Boros range.
+- **The margin check matches Boros.** The ticket now counts the taker fee, the margin a close
+  frees, and the cost of a fill that is worse than the mark rate. It counts time to maturity as
+  the Boros contracts do. Before, Boros could refuse a size that the ticket allowed. When margin
+  is short, the ticket says how much and in which account. `Max size your margin funds` sets the
+  largest size your free margin funds.
+- **The pair ticket sends the orders that free margin first.** Boros checks margin after each
+  order. Before, an order that needed margin could go ahead of the close that frees it, and Boros
+  refused the batch.
+- **Rebalance shows price impact apart from the fee.** Each route shows its fee and its price
+  impact as two numbers. Price impact is not a fee. It is USDC bought above $1 or sold below $1
+  on Gate spot, and depth taken past the top of the book.
+- **Rebalance recommends by fee and time.** The recommended route is the best balance of fee and
+  time. Each extra hour counts for more than the last. Before, the terminal recommended the
+  cheapest route of 15 minutes or less, which could cost far more than a slightly longer route.
+- **Smaller things.** The route you look at and the row order stay in place when quotes refresh.
+  The idle quote refreshes every 10 seconds, not every 4. The uneven-fill warning from 1.7.8 is
+  gone, because an order now fills whole. A blocked ticket no longer says that the difference is
+  left directional. The liquidation APR and the suggested top-up count time
+  to maturity as the Boros contracts do.
+
+Existing installs get this through the in-app Update.
+
+## 1.7.8 — 2026-10-27
+
+TLDR: Fixed Rate Pairs pairs your positions by venue at any Boros date. You can exclude part of a
+Boros position from the arbitrage. A Boros send that times out no longer reads as "nothing traded".
+Opportunities sizes every card by the capital you put in. Every screen can show Simplified Chinese.
+
+- **Simplified Chinese.** The Language toggle in Settings switches every screen, hover and error
+  to Simplified Chinese. The choice is saved per browser. Boros and Gate names, tickers and
+  market names stay in English. The terms follow the Boros app's Chinese. The user guide has a
+  Chinese copy with Chinese screenshots, and both guides now describe today's screens: Capital,
+  Roll over, Open this strategy, the deal window, Fixed Rate Pairs, the fees window, Exclude and
+  the Rebalance presets. Messages from the terminal's server are translated too, including a
+  finished deal's result; raw text from Gate or
+  Boros stays in English. Translations live in `web/src/locales/<language>/`, one file per
+  screen area, so a wrong line is a one-line fix and a new language is a new folder.
+- **Fixed Rate Pairs pairs positions by venue at any date.** Each card pairs your perps and Boros
+  positions by venue and side, at any Boros date. After a half roll, the new date gets its card and
+  the old Boros position goes to Ungrouped. A position on the wrong side shows a `Wrong side` tag at any date,
+  and its row has a faint red tint. A USDC perp shows `No Boros hedge`: Boros tracks the USDT
+  perp's funding, not the USDC one's.
+- **After a half roll, the other Boros position opens at the new date.** Before, a card refused to open a
+  Boros position while the venue still held one at the old date. Now it opens, and the Boros ticket
+  says how much of it covers the perp twice and until when, at the size you type. For example:
+  "Hyperliquid SHORT holds 10 ETH at 30 Oct. This open covers 4 ETH twice until 30 Oct."
+- **Exclude part of a Boros position.** The `⋯` menu on a Boros row has one item, Exclude. It opens
+  the same size popup as Edit on Funding Bundles. Nothing saves until you press Save. The
+  excluded part moves to an Excluded list on both tabs, with Restore and Edit. Exclusions now
+  live on the terminal, so a new browser keeps them. The first load moves the exclusions your
+  browser saved to the terminal.
+- **A blocked open says why.** An open that cannot go is a grey button. Its hover gives the
+  reason, for example "Close the Gate Long tagged "Wrong side" (30 Oct) to open here." On Funding Bundles,
+  Open more no longer opens into a Boros position that you hold the wrong way.
+- **Current APR counts hedged pairs only.** The asset card's Current APR no longer counts a
+  Boros position whose perps moved to another pair, nor its margin. A `Wrong side` position is left out
+  on every card.
+- **Close perps closes the card's size.** On a card that shares a venue position with another
+  card, Close perps sends only that card's size.
+- **The pair ticket warns about an uneven fill.** On a thin book the two markets can fill to
+  different sizes. The ticket now says how much would be left unhedged. A Use button sets the
+  size that fills on both markets.
+- **A Boros send that times out is checked.** Before, a 408 from Boros read as "rejected,
+  nothing traded" while Boros was still sending the batch. Sending again could double the
+  position. Now the terminal asks Boros for the batch and reads each order's fill. It says "may
+  or may not have filled" only when Boros has no answer after 30 seconds.
+- **A close at a few cents of gas goes through.** Before, Boros refused it for gas on every
+  try. Now the terminal sends it once more with a $1 gas top-up.
+- **Opportunities sizes by capital.** The size box now sets Capital: the margin you post on all
+  positions, which is what the APR is on. Each card finds the notional per position that uses exactly
+  that capital, walks the Boros and perp books at that size, and shows it. The default is $200k
+  of capital. The Notional per leg mode is gone, and a size saved in 1.7.7 does not carry over:
+  the box opens on $200k once, then keeps your pick. The presets now include $1M. The Custom button is gone: click the box and
+  type any amount, or pick a preset. Open this strategy fills the ticket at the
+  card's own notional. Above $1M per leg, the perp slippage assumes $1M orders sent one after
+  another, and a note under the size says so. Perp entry now starts on Limit + hedge, on
+  Opportunities and in the pair ticket, and the ticket follows the entry you pick on
+  Opportunities. A card's Return is now called Est. profit.
+- **Perp legs stop under the CrossEx position cap.** CrossEx gives a perp its top leverage
+  only up to a size cap, for example $50M on Gate BTC and $1M on Gate HYPE. Gate refuses an
+  order past it. Before, Opportunities priced cards past that cap, and an open past it failed
+  after the first leg. Now every perp stops 2% under its cap. Opportunities sizes a card 3% under
+  it and says "This pair takes at most $X of capital". An open past it is refused before anything
+  is sent. Open this strategy checks its perps before the Boros step too, so the Boros positions never
+  open when CrossEx would refuse their hedge. The 1% between the two leaves room for the price to
+  move between the steps. The check counts deals still working and orders resting on the same perp. A trade
+  that shrinks a position always goes through. A market pair sends its Gate leg first.
+- **A locked rate reads pay or receive everywhere.** Pair rows, Funding Bundles and Close Boros
+  say "pay 8.74%" or "receive 7.12%" instead of a signed rate. Funding Bundles keeps its after-fee
+  rate, and its column says so: Net fixed APR.
+- **Long first on every screen.** Opportunities, Open this strategy, the Boros ticket and the perp
+  ticket all list the Long side or Market A first.
+- **Smaller things.** Every position row shows its venue icon, and a spread row shows its icon once.
+  A spread left in Ungrouped is named as the spread, for example "ETH Spread HL-GATE", not
+  "Hyperliquid". The open-only roll review names the
+  spread market it opens, for example "ETH Spread HL-GATE". The coin chip says `Not fully hedged`
+  when a Boros position is held but too small or the wrong way, and names the side only when it is
+  truly missing. Opportunities says how many pairs it leaves out at your capital. The Boros ticket
+  names its two markets Market A and Market B, and Open this strategy says which venue each step
+  trades on. Boros Long and Short chips say in their hover what the side pays and receives. The
+  Chinese uses one glossary on every screen. Boros and perp positions carry the same round tag in
+  every table: "CrossEx" on Fixed Rate Pairs and Ungrouped, "Perp" on Funding Bundles. A missing
+  position looks the same on both tabs. Small tags are easier to read, and a yellow tag and its row
+  use one yellow. Limit orders shows its count once and names CrossEx when empty. Icons are the same
+  set as the Boros app, including the check on the share image.
+
+Existing installs get this through the in-app Update.
+
+## 1.7.7 — 2026-10-21
+
+TLDR: Boros login works when the page is not opened at localhost. A login that Boros does
+not approve puts your working login back. Closing one Boros leg works when gas is in debt.
+
+- **Log in when the page is not on localhost.** Before, the login worked only when the page
+  address was `localhost` or `127.0.0.1`. From any other address, for example a proxy in front
+  of the terminal, it ended with "Not approved". The browser sent the approval to Boros, and
+  Boros refuses pages it does not list. Now the terminal sends the approval itself. Do not put
+  the terminal behind a proxy: anyone who can load the page can trade. To reach a remote
+  machine, use the SSH tunnel that the README shows.
+- **A failed login keeps your working login.** The wallet signs first. The terminal saves
+  nothing before the signature. Before, the new key replaced your working login while the
+  wallet prompt was open, and closing the tab then left you logged out. Now the wallet that
+  trades keeps trading until Boros approves the new login. If Boros does not approve it, the
+  terminal puts the old login back. It says "<wallet> is still logged in" only when Boros
+  shows that login approved.
+- **Close one Boros leg when gas is in debt.** Before, closing one leg at a negative gas
+  balance could fail with "Insufficient gas balance", and the leg stayed open. The close
+  cancels that market's orders first, and that cancel went out with no gas top-up, so Boros
+  refused it. Now the cancel carries the top-up ($1 plus the debt, from cross margin), and
+  the close waits until Boros books it, so the top-up is paid once. If the top-up fails, the
+  error says to add cash to that coin's Boros cross account.
+- **Smaller things.** "Logged in" shows only for the login you just signed, not for an older
+  login of the same wallet.
+
+Existing installs get this through the in-app Update.
+
+## 1.7.6 — 2026-10-17
+
+TLDR: Every roll is one batch that Boros previews first, singles ↔ spread included. Fixed Rate
+Pairs splits a book by size, so a part single no longer hides the spread offer. A trade shows
+on the cards in seconds.
+
+- **Every roll: one batch, one preview.** A roll sends its closes and then its opens in one
+  batch, all or none. Before the send, Boros previews the whole batch and the roll window
+  shows the required and available margin from it. This works for singles → singles,
+  singles → spread, spread → singles and spread → spread, whole or in part. Before, a roll
+  between singles and a spread showed "Simulation failed" and no margin. A roll with no
+  preview is blocked. The exact size held moves, so no dust stays behind. A whole roll exits
+  the old markets once they are flat, so it works at the 10-market limit.
+- **Clearer roll refusals.** One bullet per cause, and each fix said once. The market limit,
+  your own order on the market and low gas each have plain text. On a part roll at the
+  market limit, the fix offers the whole roll only when it frees enough markets (except when
+  another pair shares the market; fixed in 1.7.7).
+- **Roll into a market you hold the other way.** When the new market holds the opposite side
+  of another pair, the roll window shows the same tick box as the order ticket. Before, the
+  roll was stuck behind a blocker with no box.
+- **"Margin freed" is right.** The exit step shows the margin the close releases. Before, a
+  whole close showed 0.
+- **Rolls stay inside the Boros rate limit.** Roll windows refresh every 10 s and reuse the
+  account reads for 15 s. The check before a send always reads fresh. Before, one open roll
+  window used the whole limit and every Boros read failed for up to a minute.
+- **Fixed Rate Pairs split by size.** A held single that covers part of a perp unit no longer
+  turns the whole unit into singles: the rest keeps its spread offer. Opens are capped at what
+  the venue lacks. Missing legs read "held / needed", for example "0 / 0.05 ETH", and the badge
+  names the gap: "missing 0.05 ETH", also on the Funding Bundles row. Gaps that
+  differ by under $25 a side count as even. A single under $50 no longer hides the spread offer.
+- **Open-only rolls.** After a roll that keeps the old legs, the perps hedge the new, later
+  legs. The old legs show as their own card, with the perps they lack, until they mature.
+  Within one venue pair, the further maturity takes the perps first, unless that hedges less
+  of the book. A roll that fills a hair short leaves no tiny card on the old date. The roll
+  window says this in three bullets.
+- **A Boros leg held the other way.** The card marks it "held other way" and offers Close,
+  not Open. Before, the Open would net against it, and a wrong-way spread offered perps that
+  would close the ones you hold. A single counts only on its hedge side: before, an HL long
+  single behind HL short perps read as hedged.
+- **Share of a shared leg.** The percent after a leg size has a hover with the whole position,
+  this pair's part and the other cards' part.
+- **Telegram roll alerts.** One suggestion per held pair, with its kind (singles or spread, to
+  singles or spread) and its markets.
+- **Boros rebate per market.** The rebate chip and "Include rebate in APR" use each market's
+  own rate. A card with two rates shows "40-50%"; the hover gives each leg's rate.
+- **Trades show in seconds.** After a Boros trade, the cards update within a few seconds.
+  Before, they took up to 2 minutes, because the terminal re-read the fill history of every
+  market the account ever traded. The header margin updates with the cards.
+- **Fewer Boros reads.** A pair under $100, which shows no rate, no longer sends roll probes.
+  Matured markets load in one read. A new wallet's settlement history loads once, not twice.
+- **Smaller changes.** Each roll option names its target ("→ singles" or the spread). The roll
+  window shows "—" until the preview is back. A Boros rate limit reads "Boros rate limit
+  reached. It retries in 10 s." Exact sizes show when a short label would read
+  "2.4k / 2.4k ETH". Reduce-only on a pair stays on a held spread; close singles from their
+  pair card.
+
+## 1.7.5 — 2026-10-14
+
+TLDR: Boros spread markets. Where Boros lists one, a single Boros order hedges a
+Hyperliquid/Gate pair, so a pair has 3 legs instead of 4. Low Boros gas no longer stops an
+order. ETH and BTC coin books need a 0.1% match to read "Hedged".
+
+- **Spread markets.** A spread market such as "ETH Spread HL-GATE" is one Boros market that
+  pays the funding gap between two venues. Where Boros lists one for a pair's two venues,
+  coin, collateral and maturity, the pair uses it: 1 Boros order, one fee and one margin
+  instead of two. Without one, the pair keeps its 2 single Boros legs. Opportunities,
+  Positions, Funding Bundles, close, roll, Telegram roll alerts and share links all read a
+  spread leg as one leg that covers both venues. If you hold a spread and 2 singles at the
+  same venues and maturity, Fixed Rate Pairs shows them as 2 pairs, so you can compare their
+  rates and close or roll each one on its own. The spread pair is hedged by your perps first;
+  a pair the perps do not cover shows the missing perps. Any two venues work, not only
+  Hyperliquid and Gate. A spread that Boros has not launched in its app yet is treated as
+  close-only: it takes no new orders.
+- **Order ticket uses the spread.** Boros rates → Pair: when the two picked markets have a
+  trading spread market, the order goes on the spread. A "Trade on ETH Spread HL-GATE" line
+  says so. A paused or close-only spread trades the singles.
+- **Low gas no longer stops an order.** An order still adds about $1 of Boros gas when gas
+  runs low. If the traded coin cannot spare it, the dollar now comes from the coin with the
+  most free cross margin. Before, the open was blocked and a close at gas debt failed. The
+  "Top up gas by hand" box is gone, because every order tops up by itself. A close shows a
+  gas line only when gas is below $0.
+- **Perfect hedge 0.1% on ETH and BTC coin books.** "Hedged" and the "To complete the hedge"
+  hint now need the legs within 0.1%, not 2%, on ETH and BTC coin-margined books. USDT-market
+  legs, HYPE and other coins keep 2%. The locked APR and profit at maturity do not change.
+- **Bigger Boros orders fill.** The order ticket now uses the same rate limit as Boros. Before,
+  it used a tighter one on most markets (Gate ETHUSDT 27 Nov: ±1.05% instead of ±1.50%), so it
+  blocked wider tolerances and capped large orders that Boros would have filled.
+- **Liquidation APR matches Boros.** The order ticket now works out a Boros leg's liquidation
+  rate the way the Boros contract does. Before, a short showed liquidation too far away once
+  the rate passed the margin floor: Hyperliquid ETH 27 Nov, short at 7.87%, showed 9.48%; the
+  real figure is 9.03%. As in the Boros app, a rate past 250% (or past 10 × the mark rate)
+  shows "N/A", in the ticket and under held Boros legs.
+- **Rolls match your coin.** Roll over and the Telegram roll alert now offer markets in the
+  coin you hold. Before, a BTC Hyperliquid/Gate pair was offered a USDT market and got no
+  roll alert.
+- **Share links.** The share card shows a pair's Boros side as one spread row. Long Boros legs
+  now read the right way round on the share page. Links shared before keep their old numbers.
+- **Smaller changes.** The Pairs tab is "Fixed Rate Pairs". The form that closes only the
+  Boros legs is titled "Close Boros legs". Double-click the amount on Opportunities to edit it.
+  Long leg names wrap instead of running into the Size column. Boxed buttons start with a
+  capital: "Open more", "Ack", "Restore", "Mark".
+
+## 1.7.4 — 2026-10-09
+
+TLDR: Boros gas top-ups now pay from the market you trade, in that market's own coin. Accounts
+with no USDT on Boros can trade again.
+
+- **Gas top-up from the traded market.** When prepaid Boros gas runs low, an order adds about
+  $1 of gas. Before, that dollar always came out of the USDT account, so a trader with only ETH
+  or BTC collateral could not trade at all. Now it comes out of the traded market's own
+  collateral: ETH, BTC or USDT, at that coin's price.
+- **"Top up gas" pays in the market's coin too.** The answer names the coin it paid in. With
+  no market picked, it pays from the account with the most free margin.
+- **A clear warning when a coin has no price.** If Boros shows no price for the collateral,
+  the ticket says the order cannot top up gas, and points you to the Boros app.
+
+## 1.7.3 — 2026-10-05
+
+TLDR: An Accounts tab and one health status in the header, for Gate and Boros together. Roll
+into a new maturity without closing the old legs. A clearer Boros pair ticket. Safer Boros
+closes. Fixes from the security audit, and updates that keep your setup.
+
+- **Accounts tab (was Balances).** One card lists every account: Gate CrossEx and each Boros
+  account, with available / balance, IM used and MM used. A Boros account reads in its own
+  coin first, with dollars under it. Every account liquidates at 100% MM used, so one scale
+  applies: amber from 67%, red from 91%. The card starts with a verdict, such as "All
+  accounts healthy" or "1 account near liquidation".
+- **One health status in the header.** It reads "Healthy", or names the account at risk, such
+  as "Boros ETH cross 95% MM used". It also shows Gate and Boros available / balance. Click it
+  to open Accounts. Every Boros leg on Positions shows its liquidation APR.
+- **Roll without closing the old legs.** The roll window has an "Open only (keep old legs)"
+  mode. It opens the new maturity and leaves the old legs to settle at maturity, so you pay no
+  exit fee. Its options show only the opening cost. The extra Boros pair reads "Excess hedge".
+- **Roll any time.** Roll over is offered on every live pair. The reminders still start 10
+  days before maturity.
+- **Boros pair ticket.** Pick the coin, then each leg's market, then a maturity both markets
+  list. Each market names its collateral, such as "Gate ETHUSDT · ETH". Two markets with no
+  shared maturity say they cannot be paired. "Available" is now the largest size your
+  collateral can open, not the collateral itself.
+- **Safer Boros closes.** Both Boros legs of a pair close in one batch: both close or
+  neither. Every close and roll also cancels your resting Boros orders on those markets in
+  the same batch, so a forgotten order cannot reopen the leg. An unclear venue error on a
+  pair now reads "unknown", and a retry cannot fill the pair twice.
+- **Boros opens free their own market slots.** A Boros account can be in only so many
+  markets, and a matured market keeps its slot until it is exited. Every open now exits your
+  matured markets first, in the same batch. If no slot can be freed, the leg says "too many
+  markets".
+- **Positions.** Leftover Boros legs at two venues form a pair card with "Perp leg(s)
+  missing". Each pair's maturity bar shows the time passed on one timeline shared by the
+  coin's pairs, with a mark for today. The APR shows even when a pair is not hedged, with the
+  floating part split out. A view-only wallet shows every position, your Gate perps
+  included. It only blocks trading and hides the rebate.
+- **Perp pairs.** Execute pair no longer stays disabled while the maker price moves. A maker
+  re-peg snaps to the right side of the book. When the hedge fails, the maker order is
+  cancelled at once. A failed status read raises an alert.
+- **Updates and install.** An update keeps a custom port and folder, and installs exactly the
+  release it shows. A failed download stops the update and says so. On Windows, the
+  installer puts the old version back if the new one cannot start, and the app restarts
+  within a minute if it stops. Uninstall with purge lists anything left on disk. The app
+  sends a strict Content-Security-Policy, with more fixes from the security audit.
+
 ## 1.7.2 — 2026-09-25
 
 TLDR: Settlement-fee rebates show in the terminal. A rebated wallet sees its rebate on every

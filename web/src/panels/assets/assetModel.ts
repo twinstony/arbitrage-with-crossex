@@ -28,14 +28,21 @@ import type {
 } from '../../api/types';
 import { sizeUnitForBase } from '../../lib/boros';
 import { rebatedSettleApr } from '../../lib/rebate';
+import { isSpreadLeg, venueLegsOf } from '../../lib/spread';
+import { groupBook, sameSize, type GroupCard, type WrongSide } from './grouping';
 
 export const SECONDS_IN_YEAR = 365 * 24 * 3600;
 
 /** |net|/gross under this is "hedged" — mirrors the exposure feed's 2%. */
 export const HEDGE_TOLERANCE = 0.02;
+/** The tighter band where both sides count in coins (ETH, BTC on a
+ * coin-margined Boros market): price cannot move that gap. A USDT-market leg
+ * is fixed in dollars while the perp is fixed in coins, so its gap moves with
+ * price and keeps HEDGE_TOLERANCE (his call 2026-10-09). */
+export const COIN_HEDGE_TOLERANCE = 0.001;
 
 /** Boros coverage that lapses within this window gets an expiry warning —
- * and is the window a pair may be rolled in. 10 days, not the original 14:
+ * and is the window a roll is recommended in. 10 days, not the original 14:
  * his call 2026-09-20. Change it HERE only; the guide copy, the chip and
  * the tests all read this one number. */
 export const EXPIRY_WARN_SEC = 10 * 24 * 3600;
@@ -96,7 +103,7 @@ export interface PerpCloseLeg {
 export function pairPerpCloseLegs(pair: Pick<PairEstimate, 'legs'>): PerpCloseLeg[] {
   return pair.legs
     .filter((l) => l.kind === 'perp' && l.symbol !== undefined)
-    .map((l) => ({ symbol: l.symbol as string, qty: l.sizeToken, venue: l.venue, partial: l.share < 0.9995 }));
+    .map((l) => ({ symbol: l.symbol as string, qty: l.sizeToken, venue: l.venue, partial: !sameSize(l.share, 1) }));
 }
 
 /** The Boros legs of a pair as the close form's StrategyLeg rows: the
@@ -140,11 +147,16 @@ export function pairBorosCloseLegs(pair: Pick<PairEstimate, 'legs'>, group: Pick
  * locks minus what the pay leg locks, net of settlement fees. `lockedAprFwd`
  * is that same carry over CAPITAL (the leveraged figure the headline shows),
  * so the spread is recovered from it: carry per year = lockedAprFwd ×
- * capital; per-leg notional = half the pair's two perp notionals. Null when
- * either input is missing.
+ * capital; per-leg notional = half the pair's two RATE-leg notionals — the
+ * notional the carry was earned on. Not the perps': on a USD-collateral
+ * market the perp notional moves with price while the rate legs do not, and
+ * a 5% lock read 4% after a 25% rally. Null when either input is missing.
  */
-export function pairLockedSpread(pair: Pick<PairEstimate, 'lockedAprFwd' | 'capitalUsd' | 'notionalUsd'>): number | null {
-  const perLegNotional = pair.notionalUsd / 2;
+export function pairLockedSpread(pair: Pick<PairEstimate, 'lockedAprFwd' | 'capitalUsd' | 'legs'>): number | null {
+  const perLegNotional = pair.legs.reduce(
+    (t, l) => (l.kind !== 'yu' ? t : isSpreadLeg(l) ? t + l.notionalUsd : t + l.notionalUsd / 2),
+    0,
+  );
   return pair.lockedAprFwd !== null && perLegNotional > 0
     ? (pair.lockedAprFwd * pair.capitalUsd) / perLegNotional
     : null;
@@ -160,13 +172,73 @@ export const entryAprOf = (side: 'LONG' | 'SHORT', lockedApr: number): number =>
   side === 'SHORT' ? lockedApr : -lockedApr;
 
 /**
- * A pair whose rate legs mature inside the expiry-warn window and have not
- * matured yet — what the roll-over banner counts and the pair card flags.
- * Same window as a venue's `expiresSoon`, read per unit.
+ * A pair whose rate legs have not matured yet — what the pair card's Roll
+ * over action is offered on. No window: a roll is the trader's to make at
+ * any time (his call 2026-09-30); the window only decides when the app
+ * REMINDS (`pairRollDue`).
  */
 export function pairCanRoll(pair: Pick<PairEstimate, 'soonestMaturitySec'>, nowSec: number): boolean {
-  const m = pair.soonestMaturitySec;
-  return m > nowSec && m - nowSec < EXPIRY_WARN_SEC;
+  return pair.soonestMaturitySec > nowSec;
+}
+
+/**
+ * A pair whose rate legs mature inside the expiry-warn window and have not
+ * matured yet — what the roll-over banner counts, the pair card flags and
+ * the roll signal probes. Same window as a venue's `expiresSoon`, read per
+ * unit.
+ */
+export function pairRollDue(pair: Pick<PairEstimate, 'soonestMaturitySec'>, nowSec: number): boolean {
+  return pairCanRoll(pair, nowSec) && pair.soonestMaturitySec - nowSec < EXPIRY_WARN_SEC;
+}
+
+type TimelinePair = Pick<PairEstimate, 'hedgedSinceSec' | 'soonestMaturitySec'>;
+
+/** Where a pair's timeline starts: when it was hedged, or a month before
+ * maturity when that is unknown. */
+const timelineStartSec = (pair: TimelinePair): number =>
+  pair.hedgedSinceSec ?? pair.soonestMaturitySec - SECONDS_IN_YEAR / 12;
+
+/** The span of time every pair card of one asset is drawn on. */
+export interface TimelineAxis {
+  startSec: number;
+  endSec: number;
+}
+
+/** Earliest pair start to latest maturity, with today inside it. One axis for
+ * all of an asset's pairs is what lets their bars compare: a pair that matures
+ * sooner ends further left, and the same day sits at the same point on every
+ * card. */
+export function pairTimelineAxis(pairs: ReadonlyArray<TimelinePair>, nowSec: number): TimelineAxis {
+  let startSec = nowSec;
+  let endSec = nowSec;
+  for (const p of pairs) {
+    startSec = Math.min(startSec, timelineStartSec(p));
+    endSec = Math.max(endSec, p.soonestMaturitySec);
+  }
+  return { startSec, endSec };
+}
+
+/**
+ * A pair's bar on its asset's axis, every figure in percent of the axis:
+ * where the bar starts, its length (start → maturity), how much of that has
+ * elapsed, and where today is. True time proportions throughout — the filled
+ * part over the bar is exactly the share of the pair's term that has passed.
+ */
+export function timelineBar(
+  pair: TimelinePair,
+  nowSec: number,
+  axis: TimelineAxis,
+): { leftPct: number; widthPct: number; elapsedPct: number; todayPct: number } {
+  const span = Math.max(1, axis.endSec - axis.startSec);
+  const at = (sec: number) => Math.max(0, Math.min(100, ((sec - axis.startSec) / span) * 100));
+  const start = timelineStartSec(pair);
+  const end = pair.soonestMaturitySec;
+  return {
+    leftPct: at(start),
+    widthPct: at(end) - at(start),
+    elapsedPct: at(Math.min(Math.max(nowSec, start), end)) - at(start),
+    todayPct: at(nowSec),
+  };
 }
 
 /** A leg's size in the unit a card displays: coin quantity or dollars. */
@@ -270,6 +342,10 @@ export interface VenueHedge {
    * leg needs more LONG YU; negative → more SHORT YU (or less perp). */
   gap: number;
   covered: boolean;
+  /** Within HEDGE_TOLERANCE whatever the coin: what the locked APR needs. */
+  coveredLoose: boolean;
+  /** A Boros leg on this venue is margined in a token other than the coin. */
+  borosInDollars: boolean;
   /** Soonest maturity among this venue's Boros legs (0 = none). */
   soonestMaturity: number;
   /** Set when covered but the covering legs start maturing inside the warn
@@ -390,6 +466,7 @@ export interface PairLegDetail {
   symbol?: string;
   /** YU only: the Boros market id (what a close order names). */
   marketId?: number;
+  spreadVenues?: [string, string] | null;
   /** Margin this slice ties up TODAY (venue-reported, pro-rata). */
   imUsd: number;
   /** YU only: the margin at open, ESTIMATED — Boros margin decays toward
@@ -411,6 +488,9 @@ export interface PairEstimate {
   /** LONG perp venue / SHORT perp venue. */
   longVenue: string;
   shortVenue: string;
+  /** What the Boros side is: one spread market, or two single markets. A
+   * book holding both at the same venues and term shows two pairs. */
+  kind: 'spread' | 'singles';
   /** Paired size in the asset's unit. */
   size: number;
   unit: 'base' | 'usd';
@@ -463,6 +543,7 @@ export interface PendingLeg {
   venue: string;
   side: 'LONG' | 'SHORT';
   marketId: number;
+  spreadVenues?: [string, string] | null;
   maturity: number;
   /** Unallocated size as a quantity of the asset's coin, and in dollars. */
   sizeBase: number;
@@ -471,13 +552,16 @@ export interface PendingLeg {
   unit: 'base' | 'usd';
   /** Signed by side, as PairLegDetail.lockedApr. */
   lockedApr: number | null;
+  /** The leg's settlement fee as a yearly rate on notional, after any
+   * rebate — what a unit's spread is net of, as a 4-leg pair's is. */
+  settleFeeApr?: number;
   imUsd: number;
   /** Fraction of the venue leg (after exclusions) that no unit claimed —
    * 1 when the whole leg is pending. A close from the ungrouped list is
-   * only offered for a whole leg: the close forms size against the venue
-   * position, and closing all of a leg that is partly paired would break
-   * the pair it belongs to. */
+   * capped at this slice, so a leg partly in a pair keeps the pair's share. */
   share: number;
+  rowSizeToken: number;
+  wrongSide?: WrongSide;
 }
 
 /**
@@ -495,8 +579,8 @@ export interface UnpairedPerp {
   notionalUsd: number;
   unit: 'base' | 'usd';
   imUsd: number;
-  /** As PendingLeg.share. */
   share: number;
+  quoteTwin: boolean;
 }
 
 /**
@@ -508,6 +592,10 @@ export interface UnpairedPerp {
  * listing four anonymous rows under "ungrouped" (his call 2026-09-20).
  */
 export interface PerpOnlyPair {
+  /** Unique and stable across refreshes: the two perp symbols, the held rate
+   * legs' market ids (or 'none'), and an index. One perp unit splits into
+   * several parts at the same two venues, so the venues alone repeat. */
+  partKey: string;
   longVenue: string;
   shortVenue: string;
   /** The two perp SLICES this unit is made of, both sized to `size`. */
@@ -520,104 +608,45 @@ export interface PerpOnlyPair {
   notionalUsd: number;
   /** Perp margin plus whatever rate leg is already there. */
   imUsd: number;
-  /** A rate leg ALREADY behind one of the perps (sliced to this unit): the
-   * other side is then the only one missing, at this leg's maturity. Never
-   * both — two pending legs at the same maturity would have formed a pair. */
+  /** A rate leg ALREADY behind one of the perps, sliced to this part: the
+   * other side is then the only one missing, at this leg's maturity. Both
+   * only when the two legs share a maturity, which `deriveAsset` pairs
+   * first, so its output never holds both. */
   longYu: PendingLeg | null;
   shortYu: PendingLeg | null;
   /** What each side still has to open, in the asset's unit (0 = covered). */
   missingLong: number;
   missingShort: number;
+  /** Set when Boros the venue holds at another date already covers part of
+   * that perp: those legs, largest first, and how much of the open (in the
+   * asset's unit) covers nothing twice. The ticket warns past `room`. */
+  heldElsewhereLong?: HeldElsewhere;
+  heldElsewhereShort?: HeldElsewhere;
+  blockedLong: boolean;
+  blockedShort: boolean;
+  excludedNetsLong: ExcludedNet[];
+  excludedNetsShort: ExcludedNet[];
+  otherWay: PendingLeg[];
+  offerMaturity: number | null;
 }
+
+export type HeldElsewhere = { legs: PendingLeg[]; room: number };
+
+export type ExcludedNet = { marketId: number; venue: string; side: 'LONG' | 'SHORT'; maturity: number };
 
 /** A perp-only pair's two perps as the close form's rows: each SLICE, not
  * the venue's whole position — Hyperliquid's short may be shared with
  * another unit, and closing all of it would strip that one's hedge too. */
 export function perpOnlyCloseLegs(pair: Pick<PerpOnlyPair, 'long' | 'short'>): PerpCloseLeg[] {
-  return [pair.long, pair.short].map((l) => ({ symbol: l.symbol, qty: l.sizeBase, venue: l.venue, partial: l.share < 0.9995 }));
+  return [pair.long, pair.short].map((l) => ({ symbol: l.symbol, qty: l.sizeBase, venue: l.venue, partial: !sameSize(l.share, 1) }));
 }
 
-/** A pair this small is rounding, not a position: left among the ungrouped. */
-const PERP_ONLY_DUST_USD = 50;
-/** Below this share of its leg, a remainder is rounding and is not listed. */
-const PERP_ONLY_REST_SHARE = 0.005;
-
-/**
- * Match the unpaired perps into offsetting units, largest first, and hang
- * any pending rate leg at a matched venue on its unit. Whatever is left —
- * an unmatched remainder, a YU with no perp — comes back as `restPerps` /
- * `restYus`, re-scaled, for the ungrouped card.
- */
-export function perpOnlyPairs(
-  perps: ReadonlyArray<UnpairedPerp>,
-  yus: ReadonlyArray<PendingLeg>,
-): { pairs: PerpOnlyPair[]; restPerps: UnpairedPerp[]; restYus: PendingLeg[] } {
-  const left = new Map<UnpairedPerp, number>(perps.map((l) => [l, sizeIn(l, l.unit)]));
-  const yuLeft = new Map<PendingLeg, number>(yus.map((l) => [l, sizeIn(l, l.unit)]));
-  const slice = <T extends { sizeBase: number; notionalUsd: number; imUsd: number; share: number; unit: 'base' | 'usd' }>(l: T, take: number): T => {
-    const whole = sizeIn(l, l.unit);
-    const f = whole > 0 ? take / whole : 0;
-    return { ...l, sizeBase: l.sizeBase * f, notionalUsd: l.notionalUsd * f, imUsd: l.imUsd * f, share: l.share * f };
-  };
-  const bySize = (a: UnpairedPerp, b: UnpairedPerp) => b.notionalUsd - a.notionalUsd || a.venue.localeCompare(b.venue);
-  const longs = perps.filter((l) => l.side === 'LONG').sort(bySize);
-  const shorts = perps.filter((l) => l.side === 'SHORT').sort(bySize);
-
-  const pairs: PerpOnlyPair[] = [];
-  for (const s of shorts) {
-    for (const l of longs) {
-      if (l.venue === s.venue || l.unit !== s.unit) continue;
-      const take = Math.min(left.get(l) ?? 0, left.get(s) ?? 0);
-      if (!(take > 0)) continue;
-      const long = slice(l, take);
-      const short = slice(s, take);
-      if (long.notionalUsd + short.notionalUsd < PERP_ONLY_DUST_USD) continue;
-      left.set(l, (left.get(l) ?? 0) - take);
-      left.set(s, (left.get(s) ?? 0) - take);
-
-      // A pending rate leg at one of the two venues, on the perp's own side.
-      const yuAt = (venue: string, side: 'LONG' | 'SHORT'): PendingLeg | null => {
-        const found = yus
-          .filter((y) => y.venue === venue && y.side === side && (yuLeft.get(y) ?? 0) > 0)
-          .sort((a, b) => a.maturity - b.maturity)[0];
-        if (!found) return null;
-        const t = Math.min(take, yuLeft.get(found) ?? 0);
-        yuLeft.set(found, (yuLeft.get(found) ?? 0) - t);
-        return slice(found, t);
-      };
-      const longYu = yuAt(l.venue, 'LONG');
-      // Only ONE side may already be there; a second pending leg stays
-      // ungrouped rather than dressing two maturities up as one unit.
-      const shortYu = longYu ? null : yuAt(s.venue, 'SHORT');
-      pairs.push({
-        longVenue: l.venue,
-        shortVenue: s.venue,
-        long,
-        short,
-        size: take,
-        unit: l.unit,
-        notionalUsd: long.notionalUsd + short.notionalUsd,
-        imUsd: long.imUsd + short.imUsd + (longYu?.imUsd ?? 0) + (shortYu?.imUsd ?? 0),
-        longYu,
-        shortYu,
-        missingLong: take - (longYu ? sizeIn(longYu, longYu.unit) : 0),
-        missingShort: take - (shortYu ? sizeIn(shortYu, shortYu.unit) : 0),
-      });
-    }
-  }
-  const restOf = <T extends UnpairedPerp | PendingLeg>(all: ReadonlyArray<T>, m: Map<T, number>): T[] =>
-    all.flatMap((l) => {
-      const rem = m.get(l) ?? 0;
-      const whole = sizeIn(l, l.unit);
-      // A sliver of a leg the units all but consumed (a 325 YU against a
-      // 324.87 perp) is rounding between two venues' sizes, not a loose leg
-      // worth a card of its own: under half a percent of the leg is dropped.
-      if (!(rem > 0) || (whole > 0 && rem / whole < PERP_ONLY_REST_SHARE)) return [];
-      return [rem >= whole ? l : slice(l, rem)];
-    });
-  return { pairs, restPerps: restOf(perps, left), restYus: restOf(yus, yuLeft) };
+/** What a side still has to open. Float residue is not missing: 0.949 − 0.158
+ * against 0.791 left "missing <0.000001 ETH" with an Open leg button. The cut
+ * is relative too, as a dollar-unit leg of $8M has float steps above 1e-9. */
+function missingOf(take: number, have: { unit: 'base' | 'usd'; sizeBase: number; notionalUsd: number } | null): number {
+  return residueOf(take, have ? sizeIn(have, have.unit) : 0);
 }
-
 /** One card's inputs: its payload group and the derived numbers. */
 export interface AssetDerivedPair {
   group: AssetGroup;
@@ -681,6 +710,81 @@ export function portfolioTotals<T extends AssetDerivedPair>(
   };
 }
 
+function residueOf(whole: number, part: number): number {
+  const rest = whole - part;
+  return rest > Math.max(1e-9, whole * 1e-9) ? rest : 0;
+}
+
+/**
+ * The mirror of PerpOnlyPair: two leftover rate legs that make a unit's Boros
+ * side — a LONG YU at one venue, a SHORT YU at another, SAME maturity — with
+ * one or both perps missing behind them. The spread is already locked; what
+ * the unit lacks is the price hedge. Grouped so the card can name the missing
+ * perps and offer to open them, instead of listing the legs as ungrouped.
+ */
+export interface BorosOnlyPair {
+  longVenue: string;
+  shortVenue: string;
+  maturity: number;
+  /** The two rate-leg SLICES this unit is made of, both sized to `size`. */
+  longYu: PendingLeg | null;
+  shortYu: PendingLeg | null;
+  borosLegs: PendingLeg[];
+  /** In the asset's unit (coin quantity, or dollars). */
+  size: number;
+  unit: 'base' | 'usd';
+  /** Both rate-leg slices. */
+  notionalUsd: number;
+  /** Rate-leg margin plus whatever perp is already there. */
+  imUsd: number;
+  /** A perp ALREADY behind one of the rate legs (sliced to this unit). Never
+   * both — two leftover perps would have formed a perp-only pair first. */
+  longPerp: UnpairedPerp | null;
+  shortPerp: UnpairedPerp | null;
+  /** What each side still has to open, in the asset's unit (0 = covered). */
+  missingLong: number;
+  missingShort: number;
+  /** Receive leg minus pay leg, on notional, net of settlement fees; null
+   * while either rate is pending. */
+  lockedSpread: number | null;
+}
+
+/**
+ * A part-hedged book's carry, split in two. The FIXED part is every live rate
+ * leg's locked rate (net of settlement fees) — locked whether or not its perp
+ * is there. The FLOATING part is the funding the unlocked remainder earns:
+ * at each venue, the gap between perp and rate legs pays or receives that
+ * venue's funding (a LONG perp pays it, a LONG rate leg receives it), so a
+ * covered venue nets to zero and only the gap counts. 10 ETH long HL and
+ * short Gate with 6 ETH locked on each earns 4 ETH × (Gate − HL funding).
+ *
+ * The venue rate is what the account's own perps there REALISED over the
+ * last 7 days (his call 2026-10-01); a venue with only rate legs falls back
+ * to Boros's current floating rate. An estimate, not a lock: it moves with
+ * funding and can turn negative.
+ */
+export interface UnlockedEstimate {
+  /** (fixed + floating) / capital. */
+  apr: number;
+  fixedApr: number;
+  floatingApr: number;
+  fixedCarryPerYearUsd: number;
+  floatingCarryPerYearUsd: number;
+  /** Margin of the unhedged legs the estimate leaves out (0 = none). */
+  leftOutCapitalUsd: number;
+  /** One row per venue with an unlocked gap — what the floating part is made of. */
+  venues: Array<{
+    venue: string;
+    /** The venue's funding rate, longs-pay sign (positive = longs pay shorts). */
+    fundingApr: number;
+    source: '7d' | 'current';
+    /** Signed unlocked size (perp minus rate legs, LONG +), in dollars. */
+    gapUsd: number;
+    /** What that gap earns a year at `fundingApr`; negative = pays. */
+    carryPerYearUsd: number;
+  }>;
+}
+
 export interface AssetDerived {
   base: string;
   priceUsd: number;
@@ -690,7 +794,7 @@ export interface AssetDerived {
   /** Net perp delta across venues, in the asset's unit (signed, LONG +). */
   netPerp: number;
   grossPerp: number;
-  /** |netPerp|/grossPerp ≤ 2% (true when no perps at all). */
+  /** |netPerp|/grossPerp ≤ 0.1% on ETH and BTC, ≤ 2% on other coins (true when no perps at all). */
   deltaNeutral: boolean;
   /** Every venue's floating leg covered AND delta-neutral. */
   perfect: boolean;
@@ -719,9 +823,17 @@ export interface AssetDerived {
    * rate can also be quoted ON NOTIONAL (the cross-farm comparison basis),
    * not only on margin. */
   lockedNotionalUsd: number | null;
+  /**
+   * The APR a book that is NOT fully locked earns, estimated — only ever set
+   * where `lockedAprFwd` is null, so a book that shows its fixed rate keeps
+   * showing exactly that (his call 2026-10-01). See `UnlockedEstimate`.
+   */
+  unlockedEstimate: UnlockedEstimate | null;
   /** Rough per-pair decomposition (see PairEstimate). Empty when the book
    * has no long/short perp pairing to decompose. */
   pairs: PairEstimate[];
+  perpOnly: PerpOnlyPair[];
+  borosOnly: BorosOnlyPair[];
   /** YU legs left over once every 4-leg unit is formed (see PendingLeg). */
   pendingLegs: PendingLeg[];
   /** Perp legs (or slices) left over the same way (see UnpairedPerp). */
@@ -774,112 +886,7 @@ const signedBoros = (
   return (l.side === 'LONG' ? size : -size) * keep;
 };
 
-/** One venue's YU legs, as the allocator sees them. */
-export interface YuSlice {
-  marketId: number;
-  maturity: number;
-  /** Size in the asset's unit, AFTER exclusions. */
-  size: number;
-}
-
-/** How much of each side's YU legs a pair receives, by market id. */
-export interface YuAllocation {
-  long: Map<number, number>;
-  short: Map<number, number>;
-}
-
-/**
- * Allocate YU legs to a pair, MATCHING MATURITIES FIRST.
- *
- * The old rule scaled every YU at a venue by one perp-derived fraction, so a
- * book laddered across two maturities had each pair carry a slice of BOTH —
- * blending two locked rates and two terms into a single "Est. fixed APR"
- * while the timeline showed only the soonest. On a book whose legs were
- * opened as matched pairs (the normal case) that is pure fiction: the exact
- * pairing exists and the numbers should show it.
- *
- * So: for each maturity present on both sides, pair as much as that maturity
- * can support (capped by what this pair's perp size still needs, and by what
- * earlier pairs left unclaimed). Whatever the pair still needs after that —
- * a genuinely unmatched ladder, a one-sided maturity — falls back to the old
- * proportional split over the REMAINING legs, so nothing is lost and a book
- * with no clean pairing behaves exactly as before.
- *
- * `need` is the pair's perp-derived size; `remainingLong`/`remainingShort`
- * are mutated so pairs allocated earlier cannot be double-counted.
- */
-export function allocateYuByMaturity(
-  need: number,
-  longLegs: readonly YuSlice[],
-  shortLegs: readonly YuSlice[],
-  remainingLong: Map<number, number>,
-  remainingShort: Map<number, number>,
-): YuAllocation {
-  const long = new Map<number, number>();
-  const short = new Map<number, number>();
-  if (!(need > 0)) return { long, short };
-
-  const take = (
-    legs: readonly YuSlice[],
-    remaining: Map<number, number>,
-    out: Map<number, number>,
-    want: number,
-    maturity: number | null,
-  ): number => {
-    let got = 0;
-    // Biggest first: a ladder's main leg should absorb the pair, not be
-    // fragmented across the dust legs that happen to sort earlier.
-    const pool = [...legs]
-      .filter((l) => maturity === null || l.maturity === maturity)
-      .sort((a, b) => (remaining.get(b.marketId) ?? 0) - (remaining.get(a.marketId) ?? 0));
-    for (const l of pool) {
-      if (got >= want - 1e-9) break;
-      const avail = remaining.get(l.marketId) ?? 0;
-      if (avail <= 0) continue;
-      const t = Math.min(avail, want - got);
-      remaining.set(l.marketId, avail - t);
-      out.set(l.marketId, (out.get(l.marketId) ?? 0) + t);
-      got += t;
-    }
-    return got;
-  };
-
-  // Phase 1 — maturities present on BOTH sides, soonest first (the nearest
-  // expiry is the one a trader is managing).
-  const shared = [...new Set(longLegs.map((l) => l.maturity))]
-    .filter((m) => shortLegs.some((s) => s.maturity === m))
-    .sort((a, b) => a - b);
-  let placed = 0;
-  for (const m of shared) {
-    if (placed >= need - 1e-9) break;
-    const want = need - placed;
-    // Probe both sides against a copy first: a maturity can only pair as far
-    // as its THINNER side goes, and taking the fat side first would strand
-    // size that the other side cannot match.
-    const probeL = new Map(remainingLong);
-    const probeS = new Map(remainingShort);
-    const canL = take(longLegs, probeL, new Map(), want, m);
-    const canS = take(shortLegs, probeS, new Map(), want, m);
-    const pairable = Math.min(canL, canS);
-    if (pairable <= 1e-9) continue;
-    take(longLegs, remainingLong, long, pairable, m);
-    take(shortLegs, remainingShort, short, pairable, m);
-    placed += pairable;
-  }
-
-  /**
-   * No cross-maturity fallback: a 4-leg unit settles at ONE maturity, so
-   * size that this maturity cannot pair is not part of it. It stays in the
-   * remaining pool and surfaces as a pending leg — which is the honest
-   * answer for a ladder mid-roll, and stops a unit claiming hedge that
-   * matures on a different day.
-   *
-   * `placed` is deliberately unused past here; it stays for readability of
-   * the loop above.
-   */
-  void placed;
-  return { long, short };
-}
+const borosVenuesOf = (l: Pick<AssetBorosOpen, 'venue' | 'spreadVenues'>): readonly string[] => l.spreadVenues ?? [l.venue];
 
 /**
  * The kept fraction of a Boros market's HISTORY under its exclusion. A partial
@@ -902,46 +909,14 @@ export function borosHistoryKeep(
   return legQty > 0 ? 1 - excludedFraction(exclusions, key, legQty) : 1;
 }
 
-/**
- * Legs of two merged sub-pairs. ONE venue position attributed to both
- * sub-pairs — a single YU leg hedging two perp books at a venue, or the
- * short perp each of two long books took a share of — must come back as one
- * leg, or the close forms see the same market or symbol twice: an
- * ineligible Boros "pair" they cannot quote, and a close submitted twice.
- */
-function mergeLegs(a: readonly PairLegDetail[], b: readonly PairLegDetail[]): PairLegDetail[] {
-  const out: PairLegDetail[] = [...a];
-  const same = (x: PairLegDetail, y: PairLegDetail) =>
-    x.kind === y.kind &&
-    x.side === y.side &&
-    (x.kind === 'yu' ? x.marketId !== undefined && x.marketId === y.marketId : x.symbol !== undefined && x.symbol === y.symbol);
-  for (const leg of b) {
-    const i = out.findIndex((o) => same(o, leg));
-    if (i < 0) {
-      out.push(leg);
-      continue;
-    }
-    const prev = out[i];
-    const notionalUsd = prev.notionalUsd + leg.notionalUsd;
-    out[i] = {
-      ...prev,
-      share: Math.min(1, prev.share + leg.share),
-      sizeToken: prev.sizeToken + leg.sizeToken,
-      sizeBase: prev.sizeBase + leg.sizeBase,
-      notionalUsd,
-      // Same market, same locked rate in practice; weight by notional regardless.
-      lockedApr:
-        prev.lockedApr !== null && leg.lockedApr !== null && notionalUsd > 0
-          ? (prev.lockedApr * prev.notionalUsd + leg.lockedApr * leg.notionalUsd) / notionalUsd
-          : (prev.lockedApr ?? leg.lockedApr),
-      feesUsd: prev.feesUsd + leg.feesUsd,
-      imUsd: prev.imUsd + leg.imUsd,
-      imAtOpenUsd:
-        prev.imAtOpenUsd !== null && leg.imAtOpenUsd !== null ? prev.imAtOpenUsd + leg.imAtOpenUsd : null,
-    };
-  }
-  return out;
-}
+export const excludedNetsOf = (borosOpen: AssetBorosOpen[], exclusions: Exclusions, venue: string, side: 'LONG' | 'SHORT'): ExcludedNet[] =>
+  borosOpen
+    .flatMap((b) => {
+      if (!(excludedFraction(exclusions, borosKey(b.marketId), b.sizeToken) > 0)) return [];
+      const leg = venueLegsOf(b, 1).find((l) => l.venue === venue && l.side !== side);
+      return leg ? [{ marketId: b.marketId, venue, side: leg.side, maturity: b.maturity }] : [];
+    })
+    .sort((a, b) => a.maturity - b.maturity || a.marketId - b.marketId);
 
 export function deriveAsset(
   group: AssetGroup,
@@ -1000,6 +975,8 @@ export function deriveAsset(
         borosSigned: 0,
         gap: 0,
         covered: false,
+        coveredLoose: false,
+        borosInDollars: false,
         soonestMaturity: 0,
         expiresSoon: false,
       };
@@ -1008,26 +985,35 @@ export function deriveAsset(
     return v;
   };
 
+  const twinSigned = new Map<string, number>();
   for (const l of group.perpOpen) {
     const keep = 1 - excludedFraction(exclusions, perpKey(l.symbol), l.qty);
     if (keep <= 0) continue;
-    venueFor(l.venue).perpSigned += signedPerp(l, unit, keep);
+    if (l.quoteTwin) twinSigned.set(l.venue, (twinSigned.get(l.venue) ?? 0) + signedPerp(l, unit, keep));
+    else venueFor(l.venue).perpSigned += signedPerp(l, unit, keep);
   }
   for (const l of group.borosOpen) {
     const keep = 1 - excludedFraction(exclusions, borosKey(l.marketId), l.sizeToken);
     if (keep <= 0) continue;
-    const v = venueFor(l.venue);
-    v.borosSigned += signedBoros(l, unit, keep, group.base, group.priceUsd);
-    if (v.soonestMaturity === 0 || l.maturity < v.soonestMaturity) {
-      v.soonestMaturity = l.maturity;
-    }
+    const signed = signedBoros(l, unit, keep, group.base, group.priceUsd);
+    const inDollars = (l.collateral ?? '').toUpperCase() !== group.base.toUpperCase();
+    borosVenuesOf(l).forEach((venue, i) => {
+      const v = venueFor(venue);
+      v.borosSigned += i === 0 ? signed : -signed;
+      if (inDollars) v.borosInDollars = true;
+      if (v.soonestMaturity === 0 || l.maturity < v.soonestMaturity) {
+        v.soonestMaturity = l.maturity;
+      }
+    });
   }
 
   const gaps: HedgeGapRow[] = [];
   for (const v of byVenue.values()) {
     v.gap = v.perpSigned - v.borosSigned;
     const scale = Math.max(Math.abs(v.perpSigned), Math.abs(v.borosSigned));
-    v.covered = scale === 0 || Math.abs(v.gap) <= scale * HEDGE_TOLERANCE;
+    const tolerance = unit === 'base' && !v.borosInDollars ? COIN_HEDGE_TOLERANCE : HEDGE_TOLERANCE;
+    v.covered = scale === 0 || Math.abs(v.gap) <= scale * tolerance;
+    v.coveredLoose = scale === 0 || Math.abs(v.gap) <= scale * HEDGE_TOLERANCE;
     v.expiresSoon =
       v.covered &&
       v.soonestMaturity > 0 &&
@@ -1062,9 +1048,13 @@ export function deriveAsset(
     (a, b) => Math.abs(b.perpSigned) - Math.abs(a.perpSigned) || a.venue.localeCompare(b.venue),
   );
 
-  const netPerp = venues.reduce((s, v) => s + v.perpSigned, 0);
-  const grossPerp = venues.reduce((s, v) => s + Math.abs(v.perpSigned), 0);
-  const deltaNeutral = grossPerp === 0 || Math.abs(netPerp) / grossPerp <= HEDGE_TOLERANCE;
+  const perpNets = new Map(venues.map((v) => [v.venue, v.perpSigned]));
+  for (const [venue, signed] of twinSigned) perpNets.set(venue, (perpNets.get(venue) ?? 0) + signed);
+  const netPerp = [...perpNets.values()].reduce((s, n) => s + n, 0);
+  const grossPerp = [...perpNets.values()].reduce((s, n) => s + Math.abs(n), 0);
+  const perpTolerance = unit === 'base' ? COIN_HEDGE_TOLERANCE : HEDGE_TOLERANCE;
+  const deltaNeutral = grossPerp === 0 || Math.abs(netPerp) / grossPerp <= perpTolerance;
+  const deltaNeutralLoose = grossPerp === 0 || Math.abs(netPerp) / grossPerp <= HEDGE_TOLERANCE;
 
   // --- Totals -------------------------------------------------------------
   let perpUpnlUsd = 0;
@@ -1166,7 +1156,7 @@ export function deriveAsset(
   const roi = capitalUsd >= MIN_APR_CAPITAL_USD ? pnlUsd / capitalUsd : null;
 
   // Forward locked numbers — deterministic only where the hedge holds.
-  const coveredVenues = new Set([...byVenue.values()].filter((v) => v.covered).map((v) => v.venue));
+  const coveredVenues = new Set([...byVenue.values()].filter((v) => v.coveredLoose).map((v) => v.venue));
   let lockedCarryPerYearUsd = 0;
   let lockedToMaturityUsd = 0;
   let lockedNotionalUsd = 0;
@@ -1179,7 +1169,7 @@ export function deriveAsset(
       l.sizeToken,
       l.entryApr,
     );
-    if (keep <= 0 || !coveredVenues.has(l.venue)) continue;
+    if (keep <= 0 || !borosVenuesOf(l).every((venue) => coveredVenues.has(venue))) continue;
     if (!(l.maturity > nowSec)) continue;
     anyLocked = true;
     if (entryApr === null) {
@@ -1203,333 +1193,419 @@ export function deriveAsset(
   }
   // "Locked" means the whole book is: a venue with a missing or short leg
   // has no deterministic carry to quote, however good the covered half.
-  const lockedOk = anyLocked && !hasUnknownRate && deltaNeutral && gaps.length === 0;
+  const lockedOk =
+    anyLocked && !hasUnknownRate && deltaNeutralLoose && [...byVenue.values()].every((v) => v.coveredLoose);
   const lockedAprFwd =
     lockedOk && capitalUsd >= MIN_APR_CAPITAL_USD ? lockedCarryPerYearUsd / capitalUsd : null;
 
-  /**
-   * PAIR ESTIMATES — decompose the book into long-venue⇄short-venue
-   * 4-leg sub-strategies, proportionally. Each LONG perp venue takes a
-   * size-proportional slice of the whole SHORT side (and of the short
-   * venues' Boros legs); its own venue's Boros legs ride along whole.
-   */
+  // A book whose fixed rate cannot be quoted gets an ESTIMATE instead —
+  // never in place of one that can (see UnlockedEstimate). `dropBoros` and
+  // `dropPerps` are slices left out of it with their margin.
+  const estimateOf = (dropBoros: readonly PendingLeg[], dropPerps: readonly UnpairedPerp[]): UnlockedEstimate | null => {
+    if (lockedAprFwd !== null) return null;
+    if (group.perpOpen.length === 0 && group.borosOpen.length === 0) return null;
+    const leftOutCapitalUsd = [...dropBoros, ...dropPerps].reduce((t, l) => t + l.imUsd, 0);
+    const cap = capitalUsd - leftOutCapitalUsd;
+    if (cap < MIN_APR_CAPITAL_USD) return null;
+    const droppedShare = new Map<number, number>();
+    const droppedGap = new Map<string, number>();
+    const addGap = (venue: string, signed: number) => droppedGap.set(venue, (droppedGap.get(venue) ?? 0) + signed);
+    for (const d of dropBoros) {
+      droppedShare.set(d.marketId, (droppedShare.get(d.marketId) ?? 0) + d.share);
+      // gap = perp − rate legs, so a dropped rate leg adds its signed size back.
+      for (const v of venueLegsOf(d, sizeIn(d, unit))) addGap(v.venue, v.side === 'LONG' ? v.size : -v.size);
+    }
+    for (const p of dropPerps) addGap(p.venue, p.side === 'LONG' ? -sizeIn(p, unit) : sizeIn(p, unit));
+    let fixedCarry = 0;
+    for (const l of group.borosOpen) {
+      const slice = keptSlice(exclusions, borosKey(l.marketId), l.sizeToken, l.entryApr);
+      const keep = slice.keep * (1 - Math.min(1, droppedShare.get(l.marketId) ?? 0));
+      if (!(keep > 1e-9)) continue;
+      // An unknown entry rate leaves the fixed part unknown — no estimate.
+      if (slice.entry === null) return null;
+      fixedCarry +=
+        (l.side === 'SHORT' ? 1 : -1) * slice.entry * l.notionalUsd * keep -
+        rebatedSettleApr(l.settleFeeApr ?? 0, rebate, l.marketId) * l.notionalUsd * keep;
+    }
+    // Each venue's funding, longs-pay sign: from the perps held there (what
+    // a SHORT received is the rate; a LONG's is its negative), weighted by
+    // notional; else Boros's current floating rate on the venue's rate legs.
+    const ownFunding = (venue: string): { rate: number; source: '7d' | 'current' } | null => {
+      let num = 0;
+      let den = 0;
+      for (const p of group.perpOpen) {
+        if (p.venue !== venue || p.fundingApr7d == null || !(p.notionalUsd > 0)) continue;
+        num += (p.side === 'SHORT' ? 1 : -1) * p.fundingApr7d * p.notionalUsd;
+        den += p.notionalUsd;
+      }
+      if (den > 0) return { rate: num / den, source: '7d' };
+      for (const b of group.borosOpen) {
+        if (b.venue !== venue || isSpreadLeg(b) || !Number.isFinite(b.floatingApr) || !(b.notionalUsd > 0)) continue;
+        num += b.floatingApr * b.notionalUsd;
+        den += b.notionalUsd;
+      }
+      return den > 0 ? { rate: num / den, source: 'current' } : null;
+    };
+    // A venue with only a spread leg: the spread floats at its first venue's
+    // rate minus its second's (core/boros/spread.ts), so this venue's rate is
+    // the other venue's own rate plus or minus the spread's. The asset feed
+    // carries no listed single market to read it from directly.
+    const funding = (venue: string): { rate: number; source: '7d' | 'current' } | null => {
+      const own = ownFunding(venue);
+      if (own) return own;
+      let num = 0;
+      let den = 0;
+      for (const b of group.borosOpen) {
+        if (!b.spreadVenues?.includes(venue) || !Number.isFinite(b.floatingApr) || !(b.notionalUsd > 0)) continue;
+        const [first, second] = b.spreadVenues;
+        const other = ownFunding(first === venue ? second : first);
+        if (!other) continue;
+        num += (first === venue ? other.rate + b.floatingApr : other.rate - b.floatingApr) * b.notionalUsd;
+        den += b.notionalUsd;
+      }
+      return den > 0 ? { rate: num / den, source: 'current' } : null;
+    };
+    const px = unit === 'base' ? group.priceUsd : 1;
+    const venues: UnlockedEstimate['venues'] = [];
+    let floatingCarry = 0;
+    for (const v of byVenue.values()) {
+      const gapUsd = (v.gap + (droppedGap.get(v.venue) ?? 0)) * px;
+      // Dust is a rounding residual, not an exposure.
+      if (Math.abs(gapUsd) < 1) continue;
+      const f = funding(v.venue);
+      if (f === null || !Number.isFinite(gapUsd)) return null;
+      // A LONG gap (more perp than rate leg) pays the venue's funding.
+      const carryPerYearUsd = -f.rate * gapUsd;
+      floatingCarry += carryPerYearUsd;
+      venues.push({ venue: v.venue, fundingApr: f.rate, source: f.source, gapUsd, carryPerYearUsd });
+    }
+    return {
+      apr: (fixedCarry + floatingCarry) / cap,
+      fixedApr: fixedCarry / cap,
+      floatingApr: floatingCarry / cap,
+      fixedCarryPerYearUsd: fixedCarry,
+      floatingCarryPerYearUsd: floatingCarry,
+      leftOutCapitalUsd,
+      venues,
+    };
+  };
+
   const keepOf = (l: AssetPerpOpen) => 1 - excludedFraction(exclusions, perpKey(l.symbol), l.qty);
   const borosKeepOf = (l: AssetBorosOpen) =>
     1 - excludedFraction(exclusions, borosKey(l.marketId), l.sizeToken);
-  /** A YU leg's whole size in the asset's unit, by its own collateral. */
   const yuSize = (l: AssetBorosOpen) => borosSizeIn(l, unit, group.base, group.priceUsd);
-  const longs = group.perpOpen.filter((l) => l.side === 'LONG' && keepOf(l) > 0);
-  const shorts = group.perpOpen.filter((l) => l.side === 'SHORT' && keepOf(l) > 0);
   const legSize = (l: AssetPerpOpen) => (unit === 'base' ? l.qty : l.notionalUsd) * keepOf(l);
-  const longTotal = longs.reduce((t, l) => t + legSize(l), 0);
-  const shortTotal = shorts.reduce((t, l) => t + legSize(l), 0);
-  const pairs: PairEstimate[] = [];
-  const pendingLegs: PendingLeg[] = [];
-  const unpairedPerps: UnpairedPerp[] = [];
-  /**
-   * What each YU leg still has to give, drawn down as pairs claim it.
-   * Shared across the whole loop so a leg can never be allocated twice —
-   * the old flat `share` could, whenever the perp shares summed past 1.
-   * Declared outside the pairing block: a book that forms no pair at all
-   * (one perp side, or none) leaves EVERY leg unclaimed, and the ungrouped
-   * list below must still say so.
-   */
-  const yuRemaining = new Map<number, number>(
-    group.borosOpen.map((b) => [
-      b.marketId,
-      yuSize(b) * borosKeepOf(b),
-    ]),
-  );
-  /** Σ share of each perp symbol the pairs claimed — the rest is unpaired. */
-  const perpClaimed = new Map<string, number>();
-  /**
-   * Every long × short combination, sized L·S / max(ΣL, ΣS): each long is
-   * spread over the shorts in proportion and vice versa, no leg is ever
-   * over-allocated, and with one short and a balanced book it collapses to
-   * "each long pairs with its slice of the short" exactly as before. A
-   * book with two SHORT venues used to produce no pairs at all.
-   */
-  const pool = Math.max(longTotal, shortTotal);
-  if (longs.length > 0 && shorts.length > 0 && pool > 0) {
-    const histByMarket = new Map(group.borosHistory.map((h) => [h.marketId, h]));
-    const yuSlicesFor = (venue: string): YuSlice[] =>
-      group.borosOpen
-        .filter((b) => b.venue === venue && borosKeepOf(b) > 0)
-        .map((b) => ({
-          marketId: b.marketId,
-          maturity: b.maturity,
-          size: yuSize(b) * borosKeepOf(b),
-        }));
-    /**
-     * One row per (long venue, short venue, MATURITY) — a 4-leg arbitrage is
-     * a fixed-term unit, so a venue pairing laddered across two terms is two
-     * units, not one blended row. Biggest first, then soonest: the largest
-     * has the strongest claim on the YU size a maturity can support.
-     */
-    const ordered = longs
-      .flatMap((l) =>
-        shorts.flatMap((sh) => {
-          const lm = new Set(yuSlicesFor(l.venue).map((y) => y.maturity));
-          return [...new Set(yuSlicesFor(sh.venue).map((y) => y.maturity))]
-            .filter((m) => lm.has(m))
-            .map((maturity) => ({ l, sh, maturity }));
-        }),
-      )
-      .sort(
-        (a, b) =>
-          (legSize(b.l) * legSize(b.sh)) / pool - (legSize(a.l) * legSize(a.sh)) / pool ||
-          a.maturity - b.maturity,
-      );
-    for (const { l: lLeg, sh: sLeg, maturity } of ordered) {
-      const lKeep = keepOf(lLeg);
-      const sKeep = keepOf(sLeg);
-      const lSize = legSize(lLeg);
-      const sSize = legSize(sLeg);
-      const longBoros = group.borosOpen.filter(
-        (b) => b.venue === lLeg.venue && b.maturity === maturity && borosKeepOf(b) > 0,
-      );
-      const shortBoros = group.borosOpen.filter(
-        (b) => b.venue === sLeg.venue && b.maturity === maturity && borosKeepOf(b) > 0,
-      );
-      /**
-       * The YU size THIS maturity can actually pair, capped by the perp
-       * pairing it sits inside: a unit is only as big as its thinnest leg.
-       * Allocation runs first and the perps follow it, so the row's size is
-       * what the hedge really is rather than a perp-derived guess.
-       */
-      const alloc = allocateYuByMaturity(
-        (lSize * sSize) / pool,
-        yuSlicesFor(lLeg.venue).filter((y) => y.maturity === maturity),
-        yuSlicesFor(sLeg.venue).filter((y) => y.maturity === maturity),
-        yuRemaining,
-        yuRemaining,
-      );
-      const allocLong = [...alloc.long.values()].reduce((a, b) => a + b, 0);
-      const allocShort = [...alloc.short.values()].reduce((a, b) => a + b, 0);
-      const size = Math.min(allocLong, allocShort);
-      if (!(size > 0)) continue;
-      // Perps ride PRO-RATA with the YU size this unit claims, so several
-      // maturity rows of the same venue pairing sum to the venue's real totals
-      // rather than each claiming the whole perp position.
-      const lShare = size / lSize; // slice of the long perp leg
-      const share = size / sSize; // slice of the short perp leg
-      let cap = lLeg.imUsd * lKeep * lShare + sLeg.imUsd * sKeep * share;
-      let perYear = 0;
-      let hasUnknownPairRate = false;
-      let soonest = 0;
-      const legs: PairLegDetail[] = [
-        {
-          venue: lLeg.venue,
-          kind: 'perp',
-          side: 'LONG',
-          share: lShare,
-          sizeToken: lLeg.qty * lKeep * lShare,
-          sizeBase: lLeg.qty * lKeep * lShare,
-          notionalUsd: lLeg.notionalUsd * lKeep * lShare,
-          lockedApr: null,
-          feesUsd: lLeg.feesUsd * lKeep * lShare,
-          symbol: lLeg.symbol,
-          maturity: 0,
-          imUsd: lLeg.imUsd * lKeep * lShare,
-          imAtOpenUsd: null,
-        },
-        {
-          venue: sLeg.venue,
-          kind: 'perp',
-          side: 'SHORT',
-          share,
-          sizeToken: sLeg.qty * sKeep * share,
-          sizeBase: sLeg.qty * sKeep * share,
-          notionalUsd: sLeg.notionalUsd * sKeep * share,
-          lockedApr: null,
-          feesUsd: sLeg.feesUsd * sKeep * share,
-          symbol: sLeg.symbol,
-          maturity: 0,
-          imUsd: sLeg.imUsd * sKeep * share,
-          imAtOpenUsd: null,
-        },
-      ];
-      // "First fully hedged" = the LATEST leg start: the hedge only exists
-      // once every leg is in place. Perps carry their open time; a Boros
-      // leg's first settlement/trade stands in for its open (hourly, so at
-      // most an hour late). Legs with no known start are skipped.
-      let hedgedSince = 0;
-      const legStart = (t: number | null | undefined) => {
-        if (t && t > hedgedSince) hedgedSince = t;
-      };
-      legStart(lLeg.openedAt);
-      legStart(sLeg.openedAt);
-      const perpOpened = Math.max(lLeg.openedAt ?? 0, sLeg.openedAt ?? 0);
-      let borosOpened = Number.POSITIVE_INFINITY;
-      let borosFeesPaidUsd = 0;
-      const addBoros = (b: AssetBorosOpen, frac: number) => {
-        const slice = keptSlice(exclusions, borosKey(b.marketId), b.sizeToken, b.entryApr);
-        const keep = slice.keep * frac;
-        const entryApr = slice.entry;
-        cap += b.imUsd * keep;
-        if (b.maturity > nowSec) {
-          // Net of the settlement fee — see the asset-level note: a cost to
-          // either side, unavoidable, so it lives inside the locked rate.
-          if (entryApr === null) hasUnknownPairRate = true;
-          else
-            perYear +=
-              (b.side === 'SHORT' ? 1 : -1) * entryApr * b.notionalUsd * keep -
-              rebatedSettleApr(b.settleFeeApr ?? 0, rebate, b.marketId) * b.notionalUsd * keep;
-          if (soonest === 0 || b.maturity < soonest) soonest = b.maturity;
-        }
-        const h = histByMarket.get(b.marketId);
-        // TRADE fees only: settlement fees are already netted out of the
-        // locked rate above, and charging them again here would double-count
-        // them against the same carry.
-        const fees = h ? h.tradeFeeUsd * keep : 0;
-        borosFeesPaidUsd += fees;
-        legStart(h?.firstEventSec);
-        if (h?.firstEventSec) borosOpened = Math.min(borosOpened, h.firstEventSec);
-        legs.push({
-          venue: b.venue,
-          kind: 'yu',
-          side: b.side,
-          share: frac,
-          sizeToken: b.sizeToken * keep,
-          sizeBase: borosSizeIn(b, 'base', group.base, group.priceUsd) * keep,
-          notionalUsd: b.notionalUsd * keep,
-          lockedApr: entryApr === null ? null : (b.side === 'SHORT' ? 1 : -1) * entryApr,
-          feesUsd: fees,
-          maturity: b.maturity,
-          marketId: b.marketId,
-          imUsd: b.imUsd * keep,
-          imAtOpenUsd:
-            h?.firstEventSec && b.maturity > nowSec && b.maturity > h.firstEventSec
-              ? (b.imUsd * keep * (b.maturity - h.firstEventSec)) / (b.maturity - nowSec)
-              : null,
-        });
-      };
-      for (const b of longBoros) {
-        const got = alloc.long.get(b.marketId) ?? 0;
-        const whole = yuSize(b) * borosKeepOf(b);
-        if (got > 0 && whole > 0) addBoros(b, got / whole);
-      }
-      for (const b of shortBoros) {
-        const got = alloc.short.get(b.marketId) ?? 0;
-        const whole = yuSize(b) * borosKeepOf(b);
-        if (got > 0 && whole > 0) addBoros(b, got / whole);
-      }
-      const notionalUsd = lLeg.notionalUsd * lKeep * lShare + sLeg.notionalUsd * sKeep * share;
-      // Exit cost: both perp legs crossed once at taker — the account's own
-      // per-venue schedule when known, a flat 4.5bp otherwise.
-      const FALLBACK_TAKER_RATE = 0.00045;
-      const exitFeeUsd =
-        lLeg.notionalUsd * lKeep * lShare * (takerOf(lLeg.symbol) ?? FALLBACK_TAKER_RATE) +
-        sLeg.notionalUsd * sKeep * share * (takerOf(sLeg.symbol) ?? FALLBACK_TAKER_RATE);
-      // A 4-leg arbitrage needs all four: a perp AND a YU at each venue.
-      // Two perps with a YU on one side only are a hedge in progress, and
-      // quoting them as a "pair" would lend a locked rate to a book that has
-      // none yet — the missing-leg rows already say what to open.
-      if (longBoros.length === 0 || shortBoros.length === 0) continue;
-      perpClaimed.set(lLeg.symbol, (perpClaimed.get(lLeg.symbol) ?? 0) + lShare);
-      perpClaimed.set(sLeg.symbol, (perpClaimed.get(sLeg.symbol) ?? 0) + share);
-      pairs.push({
-        longVenue: lLeg.venue,
-        shortVenue: sLeg.venue,
-        size,
-        unit,
-        notionalUsd,
-        capitalUsd: cap,
-        lockedAprFwd:
-          cap >= MIN_APR_CAPITAL_USD && perYear !== 0 && !hasUnknownPairRate ? perYear / cap : null,
-        exitFeeUsd,
-        hedgedSinceSec: hedgedSince > 0 && hedgedSince < nowSec ? hedgedSince : null,
-        perpOpenedSec: perpOpened > 0 ? perpOpened : null,
-        borosOpenedSec: Number.isFinite(borosOpened) ? borosOpened : null,
-        soonestMaturitySec: maturity > nowSec ? maturity : soonest,
-        legs,
-        perpFeesPaidUsd: lLeg.feesUsd * lKeep * lShare + sLeg.feesUsd * sKeep * share,
-        borosFeesPaidUsd,
-      });
-    }
-    /**
-     * Merge units that are the SAME venue pairing at the SAME maturity.
-     * Two perp positions on one venue (an ETH_USDT and an ETH_USDC book,
-     * say) generate one triple each, and showing them apart reads as two
-     * hedges when it is one — with two nearly-identical APRs sitting side
-     * by side, which is exactly what a duplicate looks like.
-     */
-    const merged = new Map<string, PairEstimate>();
-    for (const p of pairs) {
-      const k = `${p.longVenue}:${p.shortVenue}:${p.soonestMaturitySec}`;
-      const prev = merged.get(k);
-      if (!prev) {
-        merged.set(k, p);
-        continue;
-      }
-      const cap = prev.capitalUsd + p.capitalUsd;
-      // Rates combine on capital — the only weighting under which the
-      // merged row earns what its two halves earned.
-      const apr =
-        prev.lockedAprFwd !== null && p.lockedAprFwd !== null && cap > 0
-          ? (prev.lockedAprFwd * prev.capitalUsd + p.lockedAprFwd * p.capitalUsd) / cap
-          : (prev.lockedAprFwd ?? p.lockedAprFwd);
-      merged.set(k, {
-        ...prev,
-        size: prev.size + p.size,
-        notionalUsd: prev.notionalUsd + p.notionalUsd,
-        capitalUsd: cap,
-        lockedAprFwd: apr,
-        exitFeeUsd: prev.exitFeeUsd + p.exitFeeUsd,
-        perpFeesPaidUsd: prev.perpFeesPaidUsd + p.perpFeesPaidUsd,
-        borosFeesPaidUsd: prev.borosFeesPaidUsd + p.borosFeesPaidUsd,
-        legs: mergeLegs(prev.legs, p.legs),
-        hedgedSinceSec:
-          prev.hedgedSinceSec !== null && p.hedgedSinceSec !== null
-            ? Math.max(prev.hedgedSinceSec, p.hedgedSinceSec)
-            : (prev.hedgedSinceSec ?? p.hedgedSinceSec),
-      });
-    }
-    pairs.length = 0;
-    pairs.push(...merged.values());
-    pairs.sort((a, b) => b.notionalUsd - a.notionalUsd || a.soonestMaturitySec - b.soonestMaturitySec);
-  }
-  /**
-   * Whatever no 4-leg unit could claim: the far end of a ladder mid-roll,
-   * a rate leg opened before its hedge, a perp at a venue with no YU. Dust
-   * below 0.1% of the leg is a rounding residual, not a position — it would
-   * read as a phantom "pending" row on a book that is fully paired.
-   */
-  for (const b of group.borosOpen) {
-    const left = yuRemaining.get(b.marketId) ?? 0;
-    const whole = yuSize(b) * borosKeepOf(b);
-    if (whole <= 0 || left <= whole * 0.001) continue;
-    const pendingEntry = keptSlice(exclusions, borosKey(b.marketId), b.sizeToken, b.entryApr).entry;
-    pendingLegs.push({
-      venue: b.venue,
-      side: b.side,
-      marketId: b.marketId,
-      maturity: b.maturity,
-      sizeBase: borosSizeIn(b, 'base', group.base, group.priceUsd) * (left / (yuSize(b) || 1)),
-      notionalUsd: b.notionalUsd * (left / (yuSize(b) || 1)),
-      unit,
-      lockedApr: pendingEntry === null ? null : (b.side === 'SHORT' ? 1 : -1) * pendingEntry,
-      imUsd: b.imUsd * (left / whole),
-      share: left / whole,
-    });
-  }
-  pendingLegs.sort((a, b) => a.maturity - b.maturity || b.notionalUsd - a.notionalUsd);
-  for (const l of [...longs, ...shorts]) {
-    const keep = keepOf(l);
-    const left = 1 - Math.min(1, perpClaimed.get(l.symbol) ?? 0);
-    if (keep <= 0 || left <= 0.001) continue;
-    unpairedPerps.push({
+  const keptPerps = group.perpOpen.filter((l) => keepOf(l) > 0);
+  const keptBoros = group.borosOpen.filter((b) => borosKeepOf(b) > 0);
+  const borosById = new Map(keptBoros.map((b) => [b.marketId, b]));
+  const histByMarket = new Map(group.borosHistory.map((h) => [h.marketId, h]));
+  const result = groupBook({
+    perps: keptPerps.map((l) => ({
       venue: l.venue,
       side: l.side,
       symbol: l.symbol,
-      sizeBase: l.qty * keep * left,
-      notionalUsd: l.notionalUsd * keep * left,
+      size: legSize(l),
+      notionalUsd: l.notionalUsd * keepOf(l),
+      quoteTwin: l.quoteTwin ?? false,
+    })),
+    boros: keptBoros.map((b) => {
+      const size = yuSize(b) * borosKeepOf(b);
+      return { marketId: b.marketId, legs: venueLegsOf(b, size), size, notionalUsd: b.notionalUsd * borosKeepOf(b), maturity: b.maturity };
+    }),
+    restShare: unit === 'base' ? 0.001 : 0.005,
+  });
+
+  const perpSharesOf = (venue: string, side: 'LONG' | 'SHORT', size: number) => {
+    const at = keptPerps.filter((l) => l.venue === venue && l.side === side && !l.quoteTwin);
+    const total = at.reduce((t, l) => t + legSize(l), 0);
+    return total > 0 ? at.map((l) => ({ l, share: size / total })) : [];
+  };
+  const unpairedOf = (l: AssetPerpOpen, share: number): UnpairedPerp => {
+    const f = keepOf(l) * share;
+    return {
+      venue: l.venue,
+      side: l.side,
+      symbol: l.symbol,
+      sizeBase: l.qty * f,
+      notionalUsd: l.notionalUsd * f,
       unit,
-      imUsd: l.imUsd * keep * left,
-      share: left,
+      imUsd: l.imUsd * f,
+      share: f,
+      quoteTwin: l.quoteTwin ?? false,
+    };
+  };
+  const perpRowOf = (row: { venue: string; side: 'LONG' | 'SHORT'; size: number } | undefined): UnpairedPerp | null => {
+    if (!row) return null;
+    const [first, ...rest] = perpSharesOf(row.venue, row.side, row.size).map(({ l, share }) => unpairedOf(l, share));
+    if (!first) return null;
+    return rest.reduce(
+      (t, p) => ({ ...t, sizeBase: t.sizeBase + p.sizeBase, notionalUsd: t.notionalUsd + p.notionalUsd, imUsd: t.imUsd + p.imUsd }),
+      first,
+    );
+  };
+  const pendingOf = (b: AssetBorosOpen, size: number, wrongSide?: WrongSide | null): PendingLeg => {
+    const f = yuSize(b) > 0 ? size / yuSize(b) : 0;
+    const kept = yuSize(b) * borosKeepOf(b);
+    const entry = keptSlice(exclusions, borosKey(b.marketId), b.sizeToken, b.entryApr).entry;
+    const token = yuSize(b) > 0 ? (b.sizeToken * size) / yuSize(b) : 0;
+    return {
+      venue: b.venue,
+      side: b.side,
+      marketId: b.marketId,
+      spreadVenues: b.spreadVenues,
+      maturity: b.maturity,
+      sizeBase: borosSizeIn(b, 'base', group.base, group.priceUsd) * f,
+      notionalUsd: b.notionalUsd * f,
+      unit,
+      lockedApr: entry === null ? null : (b.side === 'SHORT' ? 1 : -1) * entry,
+      settleFeeApr: rebatedSettleApr(b.settleFeeApr ?? 0, rebate, b.marketId),
+      imUsd: b.imUsd * f,
+      share: kept > 0 ? size / kept : 0,
+      rowSizeToken: sameSize(token, b.sizeToken) ? b.sizeToken : Number(token.toPrecision(12)),
+      ...(wrongSide ? { wrongSide } : {}),
+    };
+  };
+  const pendingRowsOf = (rows: ReadonlyArray<{ marketId: number; size: number }>): PendingLeg[] =>
+    rows.flatMap((row) => {
+      const b = borosById.get(row.marketId);
+      return b ? [pendingOf(b, row.size)] : [];
+    });
+
+  const FALLBACK_TAKER_RATE = 0.00045;
+  const pairOf = (card: GroupCard): PairEstimate => {
+    const legs: PairLegDetail[] = [];
+    let cap = 0;
+    let notionalUsd = 0;
+    let exitFeeUsd = 0;
+    let perpFeesPaidUsd = 0;
+    let borosFeesPaidUsd = 0;
+    let perYear = 0;
+    let hasUnknownPairRate = false;
+    let hedgedSince = 0;
+    let perpOpened = 0;
+    let borosOpened = Number.POSITIVE_INFINITY;
+    const legStart = (t: number | null | undefined) => {
+      if (t && t > hedgedSince) hedgedSince = t;
+    };
+    for (const { l, share } of card.perps.flatMap((row) => perpSharesOf(row.venue, row.side, row.size))) {
+      const f = keepOf(l) * share;
+      cap += l.imUsd * f;
+      notionalUsd += l.notionalUsd * f;
+      exitFeeUsd += l.notionalUsd * f * (takerOf(l.symbol) ?? FALLBACK_TAKER_RATE);
+      perpFeesPaidUsd += l.feesUsd * f;
+      legStart(l.openedAt);
+      perpOpened = Math.max(perpOpened, l.openedAt ?? 0);
+      legs.push({
+        venue: l.venue,
+        kind: 'perp',
+        side: l.side,
+        share: f,
+        sizeToken: l.qty * f,
+        sizeBase: l.qty * f,
+        notionalUsd: l.notionalUsd * f,
+        lockedApr: null,
+        feesUsd: l.feesUsd * f,
+        symbol: l.symbol,
+        maturity: 0,
+        imUsd: l.imUsd * f,
+        imAtOpenUsd: null,
+      });
+    }
+    for (const row of card.boros) {
+      const b = borosById.get(row.marketId);
+      const kept = b ? yuSize(b) * borosKeepOf(b) : 0;
+      if (!b || !(kept > 0)) continue;
+      const frac = row.size / kept;
+      const slice = keptSlice(exclusions, borosKey(b.marketId), b.sizeToken, b.entryApr);
+      const keep = slice.keep * frac;
+      const entryApr = slice.entry;
+      cap += b.imUsd * keep;
+      if (entryApr === null) hasUnknownPairRate = true;
+      else
+        perYear +=
+          (b.side === 'SHORT' ? 1 : -1) * entryApr * b.notionalUsd * keep -
+          rebatedSettleApr(b.settleFeeApr ?? 0, rebate, b.marketId) * b.notionalUsd * keep;
+      const h = histByMarket.get(b.marketId);
+      const fees = h ? h.tradeFeeUsd * keep : 0;
+      borosFeesPaidUsd += fees;
+      legStart(h?.firstEventSec);
+      if (h?.firstEventSec) borosOpened = Math.min(borosOpened, h.firstEventSec);
+      legs.push({
+        venue: b.venue,
+        kind: 'yu',
+        side: b.side,
+        share: frac,
+        sizeToken: b.sizeToken * keep,
+        sizeBase: borosSizeIn(b, 'base', group.base, group.priceUsd) * keep,
+        notionalUsd: b.notionalUsd * keep,
+        lockedApr: entryApr === null ? null : (b.side === 'SHORT' ? 1 : -1) * entryApr,
+        feesUsd: fees,
+        maturity: b.maturity,
+        marketId: b.marketId,
+        spreadVenues: b.spreadVenues,
+        imUsd: b.imUsd * keep,
+        imAtOpenUsd:
+          h?.firstEventSec && b.maturity > nowSec && b.maturity > h.firstEventSec
+            ? (b.imUsd * keep * (b.maturity - h.firstEventSec)) / (b.maturity - nowSec)
+            : null,
+      });
+    }
+    return {
+      longVenue: card.longVenue,
+      shortVenue: card.shortVenue,
+      kind: card.spread ? 'spread' : 'singles',
+      size: card.size,
+      unit,
+      notionalUsd,
+      capitalUsd: cap,
+      lockedAprFwd: cap >= MIN_APR_CAPITAL_USD && perYear !== 0 && !hasUnknownPairRate ? perYear / cap : null,
+      exitFeeUsd,
+      hedgedSinceSec: hedgedSince > 0 && hedgedSince < nowSec ? hedgedSince : null,
+      perpOpenedSec: perpOpened > 0 ? perpOpened : null,
+      borosOpenedSec: Number.isFinite(borosOpened) ? borosOpened : null,
+      soonestMaturitySec: card.maturity ?? 0,
+      legs,
+      perpFeesPaidUsd,
+      borosFeesPaidUsd,
+    };
+  };
+
+  const otherWayIds = new Set([
+    ...result.cards.flatMap((c) => c.otherWay.map((w) => w.marketId)),
+    ...result.ungrouped.boros.filter((b) => b.wrongSide).map((b) => b.marketId),
+  ]);
+  const heldElsewhereOf = (venue: string, side: 'LONG' | 'SHORT'): PendingLeg[] =>
+    keptBoros
+      .flatMap((b) => {
+        if (otherWayIds.has(b.marketId) || !venueLegsOf(b, 1).some((l) => l.venue === venue && l.side === side)) return [];
+        const kept = yuSize(b) * borosKeepOf(b);
+        const away = result.cards.reduce((t, c) => {
+          const row = c.boros.find((r) => r.marketId === b.marketId);
+          return t + (row && !c.perps.some((p) => p.venue === venue && p.side === side) ? row.size : 0);
+        }, 0);
+        const counted = residueOf(kept, away);
+        return counted > 0 ? [pendingOf(b, counted)] : [];
+      })
+      .sort((a, b) => sizeIn(b, b.unit) - sizeIn(a, a.unit) || a.maturity - b.maturity);
+  const cardDates = result.cards.flatMap((c) => (c.maturity === null ? [] : [c.maturity]));
+  const latestCardDate = cardDates.length > 0 ? Math.max(...cardDates) : null;
+
+  const pairs: PairEstimate[] = [];
+  const perpOnly: PerpOnlyPair[] = [];
+  const borosOnly: BorosOnlyPair[] = [];
+  const keyCount = new Map<string, number>();
+  for (const card of result.cards) {
+    if (card.kind === 'hedged') {
+      pairs.push(pairOf(card));
+      continue;
+    }
+    const longPerp = perpRowOf(card.perps.find((p) => p.side === 'LONG'));
+    const shortPerp = perpRowOf(card.perps.find((p) => p.side === 'SHORT'));
+    const borosLegs = pendingRowsOf(card.boros);
+    if (card.kind === 'perpMissing') {
+      const notionalUsd = borosLegs.reduce((t, y) => t + y.notionalUsd, 0);
+      borosOnly.push({
+        longVenue: card.longVenue,
+        shortVenue: card.shortVenue,
+        maturity: card.maturity ?? 0,
+        longYu: card.spread ? null : (borosLegs.find((y) => y.side === 'LONG') ?? null),
+        shortYu: card.spread ? null : (borosLegs.find((y) => y.side === 'SHORT') ?? null),
+        borosLegs,
+        size: card.size,
+        unit,
+        notionalUsd,
+        imUsd: borosLegs.reduce((t, y) => t + y.imUsd, 0) + (longPerp?.imUsd ?? 0) + (shortPerp?.imUsd ?? 0),
+        longPerp,
+        shortPerp,
+        missingLong: missingOf(card.size, longPerp),
+        missingShort: missingOf(card.size, shortPerp),
+        lockedSpread: borosLegs.every((y) => y.lockedApr !== null)
+          ? borosLegs.reduce((t, y) => t + (y.lockedApr ?? 0) - (y.settleFeeApr ?? 0), 0)
+          : null,
+      });
+      continue;
+    }
+    if (!longPerp || !shortPerp) continue;
+    const cut = (side: 'LONG' | 'SHORT', offer: number, room: number) =>
+      residueOf(offer, room) > 0 ? heldElsewhereOf(side === 'LONG' ? card.longVenue : card.shortVenue, side) : [];
+    const heldLong = cut('LONG', card.offer.long, card.room.long);
+    const heldShort = cut('SHORT', card.offer.short, card.room.short);
+    const heldTotal = borosLegs.reduce((t, y) => t + sizeIn(y, y.unit), 0);
+    const parts = borosLegs.length > 0 ? borosLegs.map((y) => ({ y, f: heldTotal > 0 ? sizeIn(y, y.unit) / heldTotal : 1 })) : [{ y: null, f: 1 }];
+    parts.forEach(({ y, f }, i) => {
+      const scale = (p: UnpairedPerp): UnpairedPerp => ({ ...p, sizeBase: p.sizeBase * f, notionalUsd: p.notionalUsd * f, imUsd: p.imUsd * f, share: p.share * f });
+      const long = scale(longPerp);
+      const short = scale(shortPerp);
+      const base = `${long.symbol}:${short.symbol}:${y?.marketId ?? 'none'}`;
+      const n = keyCount.get(base) ?? 0;
+      keyCount.set(base, n + 1);
+      perpOnly.push({
+        partKey: `${base}:${n}`,
+        longVenue: card.longVenue,
+        shortVenue: card.shortVenue,
+        long,
+        short,
+        size: card.size * f,
+        unit,
+        notionalUsd: long.notionalUsd + short.notionalUsd,
+        imUsd: long.imUsd + short.imUsd + (y?.imUsd ?? 0),
+        longYu: y?.side === 'LONG' ? y : null,
+        shortYu: y?.side === 'SHORT' ? y : null,
+        missingLong: card.offer.long * f,
+        missingShort: card.offer.short * f,
+        blockedLong: card.blocked.long,
+        blockedShort: card.blocked.short,
+        excludedNetsLong: card.offer.long > 0 ? excludedNetsOf(group.borosOpen, exclusions, card.longVenue, 'LONG') : [],
+        excludedNetsShort: card.offer.short > 0 ? excludedNetsOf(group.borosOpen, exclusions, card.shortVenue, 'SHORT') : [],
+        otherWay:
+          i === 0
+            ? card.otherWay.flatMap((w) => {
+                const b = borosById.get(w.marketId);
+                return b ? [pendingOf(b, yuSize(b) * borosKeepOf(b), { blocks: w.blocks, againstVenue: w.againstVenue })] : [];
+              })
+            : [],
+        offerMaturity: y ? y.maturity : latestCardDate,
+        ...(heldLong.length > 0 ? { heldElsewhereLong: { legs: heldLong, room: card.room.long * f } } : {}),
+        ...(heldShort.length > 0 ? { heldElsewhereShort: { legs: heldShort, room: card.room.short * f } } : {}),
+      });
     });
   }
+  pairs.sort((a, b) => b.notionalUsd - a.notionalUsd || a.soonestMaturitySec - b.soonestMaturitySec);
+  perpOnly.sort((a, b) => b.notionalUsd - a.notionalUsd || a.partKey.localeCompare(b.partKey));
+  borosOnly.sort((a, b) => b.notionalUsd - a.notionalUsd || a.maturity - b.maturity || a.longVenue.localeCompare(b.longVenue));
+
+  const pendingLegs = result.ungrouped.boros.flatMap((row) => {
+    const b = borosById.get(row.marketId);
+    return b ? [pendingOf(b, row.size, row.wrongSide)] : [];
+  });
+  pendingLegs.sort((a, b) => a.maturity - b.maturity || b.notionalUsd - a.notionalUsd);
+  const unpairedPerps = result.ungrouped.perps.flatMap((p) =>
+    p.quoteTwin
+      ? keptPerps.filter((l) => l.symbol === p.symbol).map((l) => unpairedOf(l, p.size / legSize(l)))
+      : perpSharesOf(p.venue, p.side, p.size).map(({ l, share }) => unpairedOf(l, share)),
+  );
   unpairedPerps.sort((a, b) => b.notionalUsd - a.notionalUsd || a.venue.localeCompare(b.venue));
+
+  /**
+   * The estimate counts hedged units only: a rate leg with no perp behind it
+   * (or held the wrong way to its perps, on a card or in Ungrouped alike),
+   * and a perp with no other side, are left out with their margin. A rate leg
+   * whose perps rolled to a later term keeps its fixed rate on little more
+   * than its own margin, which shrinks toward maturity, so counting it puts
+   * the book's APR above every pair's. A quote twin
+   * stays: its margin counted before and its funding never did. A book with
+   * no hedged unit keeps the whole-book estimate.
+   */
+  const hedgedUnits = pairs.length > 0 || perpOnly.length > 0;
+  const unlockedEstimate = hedgedUnits
+    ? estimateOf(
+        [...borosOnly.flatMap((u) => u.borosLegs), ...perpOnly.flatMap((u) => u.otherWay), ...pendingLegs],
+        [
+          ...borosOnly.flatMap((u) => [u.longPerp, u.shortPerp].filter((p): p is UnpairedPerp => p !== null)),
+          ...unpairedPerps.filter((p) => !p.quoteTwin),
+        ],
+      )
+    : estimateOf([], []);
 
   return {
     base: group.base,
@@ -1569,10 +1645,13 @@ export function deriveAsset(
     aprEst,
     roi,
     lockedCarryPerYearUsd: lockedOk ? lockedCarryPerYearUsd : null,
+    unlockedEstimate,
     lockedAprFwd,
     lockedToMaturityUsd: lockedOk ? lockedToMaturityUsd : null,
     lockedNotionalUsd: lockedOk && lockedNotionalUsd > 0 ? lockedNotionalUsd : null,
     pairs,
+    perpOnly,
+    borosOnly,
     pendingLegs,
     unpairedPerps,
     rebate: rebate ?? null,

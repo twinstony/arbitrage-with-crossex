@@ -11,16 +11,19 @@
  * wallet prompts and an unexplained popup is how people click through things
  * they did not mean to:
  *   1. Connect            — read the address, switch to Arbitrum if needed
- *   2. Approve the agent  — ONE on-chain transaction, signed by the wallet
- *   3. Hand over the key  — POSTed to localhost, stored 0600
+ *   2. Approve the agent  — ONE signature in the wallet
+ *   3. Hand over the key  — the key and the signed approval go to the local
+ *                           server in one PUT; it stores the key 0600 and
+ *                           sends the approval to Boros
  *
  * The generated key never leaves this machine: it goes from `Agent.create` to
  * the local server and nowhere else. It is not logged, not put in a URL, and
  * not rendered.
  */
 import { useEffect, useRef, useState } from 'react';
+import { Trans, useTranslation } from 'react-i18next';
 import type { Hex } from 'viem';
-import { fetchJson, postJson } from '../api/client';
+import { ApiError, fetchJson } from '../api/client';
 import { qk, refreshTelegramFresh, useBorosAgent, useProvisionBorosAgent, useTelegramLinked } from '../api/queries';
 import type { BorosAgentStatus } from '../api/types';
 import { ConnectWalletButton } from '../components/ConnectWalletButton';
@@ -54,17 +57,7 @@ const approvalExpiryAt = (): number => Math.floor(Date.now() / 1000) + APPROVAL_
 const CONFIRM_TRIES = 20;
 const CONFIRM_EVERY_MS = 1500;
 
-type Step = 'idle' | 'connecting' | 'replace' | 'approving' | 'saving' | 'confirming';
-
-const STEP_LABEL: Record<Exclude<Step, 'idle'>, string> = {
-  connecting: 'Open your wallet…',
-  replace: 'Waiting for your answer…',
-  saving: 'Saving the key on this machine…',
-  approving: 'Sign in your wallet…',
-  confirming: 'Waiting for Boros…',
-};
-
-export const NOT_APPROVED_TEXT = 'Boros shows no approval for this login. Log in again.';
+type Step = 'idle' | 'connecting' | 'replace' | 'approving' | 'sending' | 'confirming';
 
 const day = (unix: number): string => fmtDateShort(unix, { year: 'numeric' });
 
@@ -73,13 +66,15 @@ const TELEGRAM_REFRESH_MS = 2_000;
 
 type Confirmed = 'approved' | 'older-server' | 'timeout' | 'unchecked';
 
-async function waitForApproval(root: string): Promise<Confirmed> {
+async function waitForApproval(root: string, expiry: number): Promise<Confirmed> {
   let lastUnknown = false;
   for (let i = 0; i < CONFIRM_TRIES; i++) {
     const s = await fetchJson<BorosAgentStatus>('/boros/agent?fresh=1').catch(() => null);
     if (s?.root && isSameAddress(s.root, root)) {
       if (!('approval' in s)) return 'older-server';
-      if (s.approval === 'approved') return 'approved';
+      // The expiry tells this login from an older one of the same wallet,
+      // which the server puts back when Boros does not approve the new one.
+      if (s.approval === 'approved' && (s.expiry ?? expiry) === expiry) return 'approved';
       lastUnknown = s.approval === 'unknown';
     }
     if (i < CONFIRM_TRIES - 1) await sleep(CONFIRM_EVERY_MS);
@@ -93,6 +88,7 @@ export interface ReplaceNotice {
 }
 
 function useBorosLogIn(onDone?: (root: string) => void, expected?: string | null) {
+  const { t } = useTranslation();
   const provision = useProvisionBorosAgent();
   const status = useBorosAgent();
   const qc = useQueryClient();
@@ -113,13 +109,11 @@ function useBorosLogIn(onDone?: (root: string) => void, expected?: string | null
     setLoginInFlight(true);
     setError(null);
     setNote(null);
-    const prev = status.data?.configured && status.data.root ? status.data.root : null;
-    let provisioned = false;
     try {
       setStep('connecting');
       const wallet = await connectWallet();
       if (expected && !isSameAddress(wallet.address, expected)) {
-        setError(`Your browser wallet is ${short(wallet.address)}. Switch it to ${short(expected)} to log in.`);
+        setError(t('trade.agent.wrongWallet', { wallet: short(wallet.address), expected: short(expected) }));
         return;
       }
 
@@ -149,28 +143,11 @@ function useBorosLogIn(onDone?: (root: string) => void, expected?: string | null
       // The API module is imported LAZILY: it pulls viem's ABI encoder, and
       // this is a one-time flow most sessions never run, so the main chunk
       // must not pay for a button most users press once.
-      setStep('saving');
-      const { generateAgentKey, approveAgent } = await import('../lib/borosAgentApi');
+      setStep('approving');
+      const { generateAgentKey, signAgentApproval } = await import('../lib/borosAgentApi');
       const { privateKey, address: agentAddress } = generateAgentKey();
       const expiry = approvalExpiryAt();
-
-      // The key is handed over BEFORE the approval is submitted. Both orders
-      // have a failure window, and this is the recoverable one: a key stored
-      // without an approval is inert and the next attempt overwrites it, while
-      // approving first and failing to store would strand a live, year-long
-      // on-chain approval for a key the browser is about to forget — costing
-      // gas, and revocable only by hand in the Boros app. The server reads the
-      // chain, so an inert key shows as "not approved", never as "can trade".
-      await provision.mutateAsync({
-        root: wallet.address,
-        accountId: 0,
-        agentPrivateKey: privateKey as Hex,
-        expiry,
-      });
-      provisioned = true;
-
-      setStep('approving');
-      await approveAgent({
+      const approveAgentCalldata = await signAgentApproval({
         walletClient: wallet.client,
         root: wallet.address,
         accountId: 0,
@@ -178,38 +155,51 @@ function useBorosLogIn(onDone?: (root: string) => void, expected?: string | null
         expiry,
       });
 
+      // The key and the signed approval go to the local server in ONE request,
+      // after the signature: a rejected prompt or a closed tab leaves the
+      // working login alone. The server saves the key, sends the approval, and
+      // keeps the new login only if Boros approves it. The browser cannot send the
+      // approval itself: Boros CORS refuses a page served from any origin it
+      // does not list, such as a terminal behind a load balancer.
+      setStep('sending');
+      try {
+        await provision.mutateAsync({
+          root: wallet.address,
+          accountId: 0,
+          agentPrivateKey: privateKey as Hex,
+          expiry,
+          approveAgentCalldata,
+        });
+      } catch (err) {
+        void qc.invalidateQueries({ queryKey: qk.borosAgent });
+        // `retryable` here means the server never answered: the connection
+        // dropped, or a proxy sent its own error page. The server still acts on
+        // Boros's answer, so read the chain below instead of guessing.
+        if (!(err instanceof ApiError && err.retryable)) throw err;
+      }
+
       // Not done until Boros shows the approval.
-      provisioned = false;
       setStep('confirming');
-      const confirmed = await waitForApproval(wallet.address);
+      const confirmed = await waitForApproval(wallet.address, expiry);
       void qc.invalidateQueries({ queryKey: qk.borosAgent });
       if (confirmed === 'timeout') {
-        setError('Boros has not confirmed yet. If Log in still shows in a minute, log in again.');
+        setError(t('trade.agent.notConfirmed'));
         return;
       }
       if (confirmed === 'unchecked') {
-        setError('Boros did not answer. If Log in shows again, log in again.');
+        setError(t('trade.agent.noAnswer'));
         return;
       }
       // The server moves Telegram alerts to this wallet on its next sync, which
       // the approval starts. Ask the bot once that has had time to start.
       setTimeout(() => void refreshTelegramFresh(qc).catch(() => undefined), TELEGRAM_REFRESH_MS);
-      const done = `Logged in ${short(wallet.address)} until ${day(expiry)}.`;
+      const done = t('trade.agent.loggedIn', { address: short(wallet.address), date: day(expiry) });
       setNote(done);
       toast?.push('success', done);
       tracked?.followBrowserWallet(wallet.address);
       onDone?.(wallet.address);
     } catch (err) {
-      // The server restores its saved login, which can be older than `prev`.
-      let restored: string | null = null;
-      if (provisioned) {
-        restored = await postJson<BorosAgentStatus>('/boros/agent/rollback', {}).then(
-          (back) => back?.root || prev,
-          () => null,
-        );
-        void qc.invalidateQueries({ queryKey: qk.borosAgent });
-      }
-      setError(`${describeWalletError(err)}${restored ? ` ${short(restored)} is still logged in.` : ''}`);
+      setError(describeWalletError(err));
     } finally {
       setStep('idle');
       setLoginInFlight(false);
@@ -232,32 +222,37 @@ function useBorosLogIn(onDone?: (root: string) => void, expected?: string | null
 
 type LogIn = ReturnType<typeof useBorosLogIn>;
 
-const buttonText = (login: LogIn, idle: string): string =>
-  login.step !== 'idle' ? STEP_LABEL[login.step] : login.busy ? 'Logging in…' : idle;
-
 /** Asked before a login that logs out the wallet that can trade now. */
 function ReplaceConfirm({ login }: { login: LogIn }) {
+  const { t } = useTranslation();
   const alertsLinked = useTelegramLinked();
   if (!login.replacing) return null;
   const { from, to } = login.replacing;
   return (
     <InlineConfirm
       tone="warn"
-      label={`Log out ${short(from)} and log in ${short(to)}?`}
+      label={t('trade.agent.replaceLabel', { from: short(from), to: short(to) })}
       question={
         <span className="font-medium">
-          Log out <span className="num">{short(from)}</span> and log in <span className="num">{short(to)}</span>?
+          <Trans
+            i18nKey="trade.agent.replaceQuestion"
+            values={{ from: short(from), to: short(to) }}
+            components={{ n: <span className="num" /> }}
+          />
         </span>
       }
-      confirmLabel={`Log in ${short(to)}`}
+      confirmLabel={t('trade.agent.loginAs', { address: short(to) })}
       onConfirm={() => login.answerReplace(true)}
       onCancel={() => login.answerReplace(false)}
     >
       <p>
-        <span className="num">{short(from)}</span> Boros legs stay open. Its Gate perps show unhedged until you log
-        it back in.
+        <Trans
+          i18nKey="trade.agent.replaceBody"
+          values={{ from: short(from) }}
+          components={{ n: <span className="num" /> }}
+        />
       </p>
-      {alertsLinked && <p>Telegram alerts are per wallet.</p>}
+      {alertsLinked && <p>{t('trade.agent.alertsPerWallet')}</p>}
     </InlineConfirm>
   );
 }
@@ -271,10 +266,18 @@ export function BorosLogInButton({
   renew?: boolean;
   onDone?: (root: string) => void;
 }) {
+  const { t } = useTranslation();
   const { address, loginLabel, openLogin } = useActiveWallet();
   const login = useBorosLogIn(onDone, address);
   // `renew`: the login still works but ends soon, so there is no loginLabel.
-  const label = loginLabel ?? (renew && address ? `Renew login for ${short(address)}` : null);
+  const label = loginLabel ?? (renew && address ? t('trade.agent.renew', { address: short(address) }) : null);
+  const stepText: Record<Exclude<Step, 'idle'>, string> = {
+    connecting: t('trade.agent.stepConnecting'),
+    replace: t('trade.agent.stepReplace'),
+    sending: t('trade.agent.stepSending'),
+    approving: t('trade.agent.stepApproving'),
+    confirming: t('trade.agent.stepConfirming'),
+  };
   if (!label && !login.note && !login.error) return null;
   return (
     <div className={`flex flex-col gap-1.5 ${className ?? ''}`}>
@@ -286,7 +289,7 @@ export function BorosLogInButton({
           disabled={login.busy}
           onClick={hasInjectedWallet() ? login.run : openLogin}
         >
-          {buttonText(login, label)}
+          {login.step !== 'idle' ? stepText[login.step] : login.busy ? t('trade.agent.loggingIn') : label}
         </button>
       )}
       <ReplaceConfirm login={login} />
@@ -307,13 +310,14 @@ export function BorosLogInButton({
  * and the header chip carries view only and a login that ends soon.
  */
 export function BorosAgentSetup({ className = '' }: { className?: string }) {
+  const { t } = useTranslation();
   const status = useBorosAgent();
   const active = useActiveWallet();
 
   if (status.data && !status.data.configured && !status.data.canProvision) {
     return (
       <p className={`rounded-lg border border-ink-700 bg-ink-950 px-3 py-2 text-[11px] text-ink-400 ${className}`}>
-        This build cannot place Boros orders. Trade the pair in the Boros app.
+        {t('trade.agent.noBuild')}
       </p>
     );
   }

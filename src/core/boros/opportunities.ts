@@ -37,6 +37,9 @@ import { touchOf, type NormalizedBook } from '../estimate/books';
 import { walkBook } from '../estimate/fill';
 import { resolveFeeRates, resolveVenueFeeRates, type VenueFeeRow } from '../estimate/fees';
 import { BOROS_TOKEN_SYMBOLS, type BorosMarket, type BorosOrderBook } from './client';
+import { prettyVenue } from '../../../web/src/lib/fmt';
+import { LIMIT_NOTE, PLAN_NOTE, PLAN_SHARE, type PositionLimit } from '../positionLimit';
+import { isSpreadMarket, type SpreadSide } from './spread';
 import { normalizeVenue, SECONDS_IN_YEAR } from './venue';
 
 /** Fungible tickers that must land in ONE group (mirrors boros-tools'
@@ -109,26 +112,28 @@ export interface OpportunityCostBreakdown {
 }
 
 export interface OpportunityLeg {
-  marketId: number;
   /** Boros platformId, display-cased. */
   venue: string;
   crossexVenue: string;
   crossexSymbol: string;
   base: string;
+}
+
+export interface OpportunityBorosLeg {
+  marketId: number;
+  side: SpreadSide;
+  venue: string;
+  spreadVenues: [string, string] | null;
   midApr: number;
-  /** The rate this leg actually locks (receive-fixed on the short, pay-fixed on
-   * the long); null when the book can't support the size. */
   execApr: number | null;
-  /** This market's settlement-fee APR (a cost to either side). Exposed per leg
-   * so the rebate overlay can discount it per market. */
   settleFeeApr: number;
+  takerFeeRate: number;
 }
 
 /** The modelled minimum capital a pair consumes, leg by leg. Each component is
  * null when an input it needs is missing, and any null nulls `capitalUsd`. */
 export interface OpportunityCapitalBreakdown {
-  borosShortImUsd: number | null;
-  borosLongImUsd: number | null;
+  borosIms: { marketId: number; imUsd: number | null }[];
   perpShortImUsd: number | null;
   perpLongImUsd: number | null;
   /** Max leverage used to size the perp leg's margin; null when unknown. */
@@ -144,6 +149,7 @@ export interface OpportunityPair {
   shortLeg: OpportunityLeg;
   /** Market B: Boros LONG fixed + perp LONG. */
   longLeg: OpportunityLeg;
+  borosLegs: OpportunityBorosLeg[];
   /** midApr_A − midApr_B — the headline spread, before any execution cost. */
   grossSpreadApr: number;
   /** execApr_A − execApr_B — what the size actually locks. */
@@ -152,6 +158,10 @@ export interface OpportunityPair {
   borosImpactApr: number | null;
   /** Which leg rests as the maker order under `maker-hedge`; null otherwise. */
   makerLeg: 'short' | 'long' | null;
+  /** The notional per leg THIS pair was priced at. Equal to the request's on a
+   * notional request; under a capital target each pair solves its own, so
+   * every per-pair USD figure must be read against this one. */
+  notionalUsd: number;
   costs: OpportunityCostBreakdown;
   capital: OpportunityCapitalBreakdown;
   /** Σ of the four capital components; null when any one of them is. */
@@ -188,7 +198,11 @@ export interface OpportunitiesResult {
   groups: OpportunityGroup[];
   meta: {
     asOfSec: number;
-    notionalUsd: number;
+    /** The shared notional per leg; null under a capital target, where every
+     * pair carries its own (`OpportunityPair.notionalUsd`). */
+    notionalUsd: number | null;
+    /** Echoes the capital target when one was requested. */
+    capitalUsd?: number;
     borosEntry: BorosEntryMode;
     entryMode: EntryMode;
     exitMode: ExitMode;
@@ -206,6 +220,7 @@ export interface MarketGroupPlan {
   underlying: string;
   /** Members, midApr descending. */
   markets: BorosMarket[];
+  spreads: BorosMarket[];
 }
 
 export interface BuildOpportunitiesInput {
@@ -219,16 +234,20 @@ export interface BuildOpportunitiesInput {
   /** `VENUE:BASE` → live CrossEx symbol. */
   symbolsByVenueBase: Map<string, string>;
   crossexVenues: ReadonlySet<string>;
-  /** CrossEx symbol → venue max leverage; absent = the risk-limit read failed
-   * or wasn't attempted, which nulls that pair's capital. */
-  leverageMaxBySymbol: Map<string, number>;
+  /** CrossEx symbol → venue max leverage and largest position; absent = the
+   * risk-limit read failed or wasn't attempted, which nulls that pair's capital. */
+  positionLimitBySymbol: Map<string, PositionLimit>;
   /** /crossex/fee rows; null = the schedule is unavailable. */
   feeRows: VenueFeeRow[] | null;
   nowSec: number;
 }
 
 export interface BuildOpportunitiesOptions {
+  /** Every pair's notional per leg. Ignored when `capitalUsd` is set. */
   notionalUsd: number;
+  /** When set, every pair is priced at ITS OWN notional: the one whose
+   * modelled capital equals this (`notionalForCapital`). */
+  capitalUsd?: number;
   borosEntry: BorosEntryMode;
   entryMode: EntryMode;
   exitMode: ExitMode;
@@ -238,6 +257,73 @@ export interface BuildOpportunitiesOptions {
 }
 
 const usd = (n: number): string => `$${Math.round(n).toLocaleString('en-US')}`;
+
+/**
+ * The notional at which a pair's modelled capital equals `targetCapital`.
+ *
+ * Capital only grows with notional — perp margin is N / leverage, and Boros
+ * margin is N × max(|locked rate|, floor) × days × kIM / 365, where a deeper
+ * book walk only adds to N × rate — so there is exactly one answer, and
+ * halving a bracket around it converges on it. `capitalAt` is the pair's own
+ * pricing, so the capital the solve lands on IS the capital the pair reports.
+ * `maxNotional`, the smaller perp leg's position limit, is the
+ * answer when the target needs more.
+ * Null when the pair's capital can't be modelled (a missing leverage cap or
+ * margin coefficient — nothing that depends on size).
+ */
+export function notionalForCapital(
+  capitalAt: (notionalUsd: number) => number | null,
+  targetCapital: number,
+  maxNotional = Infinity,
+): number | null {
+  let hi = Math.min(targetCapital, maxNotional);
+  if (capitalAt(hi) === null) return null;
+  const below = (n: number): boolean => (capitalAt(n) ?? Infinity) < targetCapital;
+  let lo = 0;
+  for (let i = 0; i < 60 && below(hi) && hi < maxNotional; i += 1) {
+    lo = hi;
+    hi = Math.min(hi * 2, maxNotional);
+  }
+  if (below(hi)) return hi;
+  for (let i = 0; i < 60 && hi - lo > hi * 1e-9; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (below(mid)) lo = mid;
+    else hi = mid;
+  }
+  return hi;
+}
+
+/** Price one pair at the requested size: at `notionalUsd`, or — under a
+ * capital target — at the notional whose capital equals it. A pair whose
+ * capital can't be modelled has no such notional: it is priced at notional =
+ * capital and says so; its null APR on capital keeps it off the list. */
+export function priceAtSize<P extends { capitalUsd: number | null; reasons: string[] }>(
+  at: (notionalUsd: number) => P,
+  size: { notionalUsd: number; capitalUsd?: number },
+  maxNotional = Infinity,
+): P {
+  if (size.capitalUsd === undefined) return at(size.notionalUsd);
+  const notional = notionalForCapital((n) => at(n).capitalUsd, size.capitalUsd, maxNotional);
+  if (notional !== null) {
+    const pair = at(notional);
+    if (pair.capitalUsd === null || pair.capitalUsd >= size.capitalUsd * (1 - 1e-6)) return pair;
+    return {
+      ...pair,
+      reasons: [
+        ...pair.reasons,
+        `This pair takes at most ${usd(pair.capitalUsd)} of capital, not ${usd(size.capitalUsd)}. One of its perps stops at ${usd(notional)}, ${PLAN_NOTE}.`,
+      ],
+    };
+  }
+  const pair = at(size.capitalUsd);
+  return {
+    ...pair,
+    reasons: [
+      ...pair.reasons,
+      `This pair's capital can't be modelled, so it can't be sized to ${usd(size.capitalUsd)} of capital.`,
+    ],
+  };
+}
 
 /**
  * VWAP over the FILLED portion of one Boros book side, walking levels in order
@@ -291,11 +377,26 @@ export function borosAprFloor(m: BorosMarket): number {
 }
 
 /**
+ * Seconds to maturity as the Boros contracts count them. Margin, the taker
+ * fee and the upfront fixed cost all run on `maturity − last settlement`
+ * (CoreStateUtils `timeToMat`), not `maturity − now`: on an 8-hour market
+ * that is up to 0.7% more with 45 days left, enough for the venue to refuse
+ * an order sized to the clock. The clock when the venue's figure is missing.
+ */
+export function borosTimeToMaturitySec(m: BorosMarket, nowSec: number): number {
+  const clock = Math.max(0, m.maturity - nowSec);
+  return m.timeToMaturitySec !== undefined && Number.isFinite(m.timeToMaturitySec)
+    ? Math.max(clock, m.timeToMaturitySec)
+    : clock;
+}
+
+/**
  * Initial margin one Boros leg posts, per the whitepaper formula:
  *   IM = N × max(|apr|, floor) × max(DTM_days, tThresh_days) / 365 × kIM
  * It is linear in N, so a USD notional yields IM in USD directly — there is no
- * collateral-price step. `execApr` is the rate that leg actually locks
- * (receive-fixed on the short, pay-fixed on the long).
+ * collateral-price step. `execApr` is the rate to charge at: the venue uses
+ * the market's mark rate, and an estimate made before a mark is known uses
+ * the rate the leg would lock.
  *
  * Null when `kIM` is missing or non-positive, so a market whose config didn't
  * carry the margin inputs degrades visibly instead of reading as free margin.
@@ -309,30 +410,65 @@ export function borosInitialMarginUsd(
   if (!Number.isFinite(m.kIM) || m.kIM <= 0) return null;
   if (!Number.isFinite(execApr) || !Number.isFinite(notionalUsd)) return null;
   const rate = Math.max(Math.abs(execApr), borosAprFloor(m));
-  const dtmDays = (m.maturity - nowSec) / DAY_SECONDS;
+  const dtmDays = borosTimeToMaturitySec(m, nowSec) / DAY_SECONDS;
   const tThreshDays = (Number.isFinite(m.tThreshSec) ? m.tThreshSec : 0) / DAY_SECONDS;
   return (notionalUsd * rate * Math.max(dtmDays, tThreshDays) * m.kIM) / DAYS_IN_YEAR;
 }
 
 /**
- * The mark rate at which a Boros position backed by EXACTLY its initial
- * margin is liquidated.
+ * The mark rate at which a Boros position liquidates: the 3-case solve of
+ * `Explorer.calcLiquidationRate` (pendle-core-v3), which the venue reports for
+ * held positions and the backend runs on its order simulation. All inputs are
+ * per unit and in years: `size` is signed (long > 0), `availValue` is the
+ * account's value without this position's value and MM, `t` the time to
+ * maturity, `tThresh` the market's time floor, `floor` its rate floor.
  *
- * A fixed-rate position's mark-to-market is linear in the rate move —
- * ΔPnL ≈ −Δrate × N × DTM/365 for a short (receive fixed), the mirror for a
- * long — and the IM and MM formulas are the same expression scaled by kIM and
- * kMM. So the loss that eats the equity down to maintenance is
- * N × max(|apr|, floor) × max(DTM, tThresh)/365 × (kIM − kMM), and the rate
- * move that produces it is
- *   Δ = max(|apr|, floor) × max(DTM, tThresh)/DTM × (kIM − kMM).
- * A short (receives fixed) loses when the rate RISES: liq = apr + Δ. A long
- * loses when it falls: liq = apr − Δ. Discounting is ignored, as it is in the
- * IM formula itself.
+ * MM = |size| × max(|mark|, floor) × kMM × max(t, tThresh). Equity is
+ * availValue + size × mark × t, so each case solves equity = MM for one shape
+ * of MM: mark inside the floor, above it, below its negative. Null when no
+ * case holds (the contract's 0). Checked against 106 live positions'
+ * liquidationApr on 2026-10-14: all equal.
+ */
+export function borosLiquidationRate(
+  size: number,
+  availValue: number,
+  kMM: number,
+  floor: number,
+  t: number,
+  tThresh: number,
+): number | null {
+  const sizeT = size * t;
+  const mm = Math.abs(size) * kMM * Math.max(t, tThresh);
+  // Near maturity the contract charges a different MM to a position whose
+  // mark rate has the same sign as its size; the solve does not cover it.
+  const switched = (rate: number) => t < tThresh * kMM && size * rate > 0;
+  if (sizeT !== 0) {
+    const rate = (mm * floor - availValue) / sizeT;
+    if (Math.abs(rate) <= floor) return rate;
+  }
+  if (sizeT - mm !== 0) {
+    const rate = -availValue / (sizeT - mm);
+    if (rate > floor && !switched(rate)) return rate;
+  }
+  if (sizeT + mm !== 0) {
+    const rate = -availValue / (sizeT + mm);
+    if (rate < -floor && !switched(rate)) return rate;
+  }
+  return null;
+}
+
+/**
+ * The mark rate at which a Boros position backed by EXACTLY its initial
+ * margin is liquidated, solved as the contract does (borosLiquidationRate).
+ * After the fill the account holds the initial margin less the upfront fixed
+ * cost, size × execApr × t, and nothing else.
  *
  * This is the FLOOR of the distance, not the account's actual one: cross
  * collateral beyond the IM, or a fatter isolated bucket, moves it further
- * out. Null when either coefficient is missing, kMM is not below kIM, or the
- * market has matured.
+ * out. Null when either coefficient is missing, kMM is not below kIM, the
+ * market has matured, or the contract finds no rate. Also null past
+ * max(250%, 10 × |mark|), where the Boros app shows "N/A" (dapp-nitro
+ * isLiquidationAprOutOfRange).
  */
 export function borosLiquidationApr(
   m: BorosMarket,
@@ -343,12 +479,97 @@ export function borosLiquidationApr(
   if (!Number.isFinite(m.kIM) || m.kIM <= 0) return null;
   if (!Number.isFinite(m.kMM) || m.kMM <= 0 || m.kMM >= m.kIM) return null;
   if (!Number.isFinite(execApr)) return null;
-  const dtmDays = (m.maturity - nowSec) / DAY_SECONDS;
-  if (!(dtmDays > 0)) return null;
-  const tThreshDays = (Number.isFinite(m.tThreshSec) ? m.tThreshSec : 0) / DAY_SECONDS;
-  const rate = Math.max(Math.abs(execApr), borosAprFloor(m));
-  const move = (rate * Math.max(dtmDays, tThreshDays) * (m.kIM - m.kMM)) / dtmDays;
-  return side === 'short' ? execApr + move : execApr - move;
+  if (!(m.maturity > nowSec)) return null;
+  const dtmDays = borosTimeToMaturitySec(m, nowSec) / DAY_SECONDS;
+  const t = dtmDays / DAYS_IN_YEAR;
+  const tThresh = (Number.isFinite(m.tThreshSec) ? m.tThreshSec : 0) / DAY_SECONDS / DAYS_IN_YEAR;
+  const floor = borosAprFloor(m);
+  const size = side === 'long' ? 1 : -1;
+  const cash = Math.max(Math.abs(execApr), floor) * m.kIM * Math.max(t, tThresh) - size * execApr * t;
+  const liq = borosLiquidationRate(size, cash, m.kMM, floor, t, tThresh);
+  if (liq === null || Math.abs(liq) > Math.max(2.5, 10 * Math.abs(m.markApr))) return null;
+  return liq;
+}
+
+/** How far from the current mark rate the terminal suggests a Boros
+ * position's liquidation rate sit: 5% APR. A suggestion, never enforced. */
+export const SUGGESTED_LIQ_DISTANCE_APR = 0.05;
+
+/** The suggested liquidation rate: the mark less the distance for a long (it
+ * liquidates as the rate falls), plus it for a short. */
+export function borosSuggestedLiquidationApr(side: 'long' | 'short', markApr: number): number | null {
+  if (!Number.isFinite(markApr)) return null;
+  return side === 'long' ? markApr - SUGGESTED_LIQ_DISTANCE_APR : markApr + SUGGESTED_LIQ_DISTANCE_APR;
+}
+
+/**
+ * The availValue a position needs for the contract to liquidate it at rate r.
+ * Every case of borosLiquidationRate solves availValue + size × t × r = MM(r),
+ * so it is MM(r) − size × t × r. Null when the market carries no MM
+ * coefficient, has matured, or is so near maturity that the contract charges
+ * an MM the solve does not cover.
+ */
+function borosAvailNeededAt(m: BorosMarket, size: number, nowSec: number): ((r: number) => number) | null {
+  if (!Number.isFinite(m.kMM) || m.kMM <= 0 || size === 0) return null;
+  if (!(m.maturity > nowSec)) return null;
+  const dtmDays = borosTimeToMaturitySec(m, nowSec) / DAY_SECONDS;
+  const t = dtmDays / DAYS_IN_YEAR;
+  const tThresh = (Number.isFinite(m.tThreshSec) ? m.tThreshSec : 0) / DAY_SECONDS / DAYS_IN_YEAR;
+  if (t < tThresh * m.kMM) return null;
+  const floor = borosAprFloor(m);
+  const mm = Math.abs(size) * m.kMM * Math.max(t, tThresh);
+  return (r) => mm * Math.max(Math.abs(r), floor) - size * t * r;
+}
+
+/**
+ * Cash, in collateral units, that moves a HELD position's liquidation rate
+ * from `liq` (as the venue reports it) out to `target`: the difference of the
+ * availValue each needs (borosAvailNeededAt). Like the venue's own rate, it
+ * holds the account's other positions where they are. 0 when `liq` is already
+ * past the target; null where the solve does not apply.
+ */
+export function borosCashToLiquidationRate(
+  m: BorosMarket,
+  size: number,
+  liq: number,
+  target: number,
+  nowSec: number,
+): number | null {
+  if (!Number.isFinite(liq) || !Number.isFinite(target)) return null;
+  const needs = borosAvailNeededAt(m, size, nowSec);
+  return needs === null ? null : Math.max(0, needs(target) - needs(liq));
+}
+
+/**
+ * Margin, in collateral units, a position opened at `execApr` must have
+ * posted for the contract to liquidate it at `target`, on its own (the same
+ * framing as borosLiquidationApr: the account holds this margin less the
+ * upfront fixed cost, size × execApr × t, and nothing else). Null where the
+ * solve does not apply.
+ */
+export function borosMarginForLiquidationRate(
+  m: BorosMarket,
+  size: number,
+  execApr: number,
+  target: number,
+  nowSec: number,
+): number | null {
+  if (!Number.isFinite(execApr) || !Number.isFinite(target)) return null;
+  const needs = borosAvailNeededAt(m, size, nowSec);
+  if (needs === null) return null;
+  const t = borosTimeToMaturitySec(m, nowSec) / DAY_SECONDS / DAYS_IN_YEAR;
+  return needs(target) + size * execApr * t;
+}
+
+/**
+ * A margin bucket's health factor: equity over maintenance margin, the same
+ * equity/maintenance ratio CrossEx's own liquidation condition uses
+ * (web/src/lib/liquidation.ts). Both inputs are in the bucket's collateral
+ * token, so the ratio is unitless. Above 1 is safe; null when no maintenance
+ * margin is posted (nothing to liquidate against).
+ */
+export function borosHealthFactor(netBalance: number, maintMargin: number): number | null {
+  return maintMargin > 0 ? netBalance / maintMargin : null;
 }
 
 /**
@@ -376,7 +597,8 @@ export function perpInitialMarginUsd(
 export function groupBorosMarkets(markets: BorosMarket[], nowSec: number): MarketGroupPlan[] {
   const groups = new Map<string, MarketGroupPlan>();
   for (const m of markets) {
-    if (m.state !== 'Normal' || m.maturity <= nowSec) continue;
+    const isSpread = isSpreadMarket(m);
+    if (m.maturity <= nowSec || (!isSpread && m.state !== 'Normal')) continue;
     const underlying = normalizeUnderlying(m.base);
     const key = `${m.tokenId}:${m.maturity}:${underlying}`;
     const group = groups.get(key) ?? {
@@ -386,13 +608,14 @@ export function groupBorosMarkets(markets: BorosMarket[], nowSec: number): Marke
       maturity: m.maturity,
       underlying,
       markets: [],
+      spreads: [],
     };
-    group.markets.push(m);
+    (isSpread ? group.spreads : group.markets).push(m);
     groups.set(key, group);
   }
   const out: MarketGroupPlan[] = [];
   for (const group of groups.values()) {
-    if (group.markets.length < 2) continue;
+    if (group.markets.length < 2 && !group.spreads.some((m) => m.state === 'Normal')) continue;
     group.markets.sort((a, b) => b.midApr - a.midApr);
     out.push(group);
   }
@@ -419,11 +642,15 @@ interface MarketRowBuild {
   long: SideExec | null;
 }
 
+/** One market's row and its two exec sides, walked at `sizeUsd`. Null size —
+ * a capital target, where each pair walks at its own notional — leaves the
+ * row's exec rates empty rather than quoting a size no pair trades at. */
 function buildMarketRow(
   market: BorosMarket,
   input: BuildOpportunitiesInput,
   options: BuildOpportunitiesOptions,
   collateralPriceUsd: number | null,
+  sizeUsd: number | null,
 ): MarketRowBuild {
   const venue = normalizeVenue(market.venue);
   const crossexVenue = input.crossexVenues.has(venue) ? venue : null;
@@ -435,7 +662,9 @@ function buildMarketRow(
   let short: SideExec | null = null;
   let long: SideExec | null = null;
   let bookStatus: BookStatus;
-  if (options.borosEntry === 'mark') {
+  if (sizeUsd === null) {
+    bookStatus = 'not-fetched';
+  } else if (options.borosEntry === 'mark') {
     short = { apr: market.markApr, filledUsd: null, insufficient: false };
     long = { apr: market.markApr, filledUsd: null, insufficient: false };
     bookStatus = 'not-fetched';
@@ -443,8 +672,8 @@ function buildMarketRow(
     const book = input.borosBooks.get(market.marketId) ?? null;
     const px = collateralPriceUsd;
     if (book && px !== null) {
-      const bidWalk = walkBorosBook(book.bids, options.notionalUsd, px);
-      const askWalk = walkBorosBook(book.asks, options.notionalUsd, px);
+      const bidWalk = walkBorosBook(book.bids, sizeUsd, px);
+      const askWalk = walkBorosBook(book.asks, sizeUsd, px);
       short = bidWalk && { apr: bidWalk.execApr, filledUsd: bidWalk.filledUsd, insufficient: bidWalk.insufficient };
       long = askWalk && { apr: askWalk.execApr, filledUsd: askWalk.filledUsd, insufficient: askWalk.insufficient };
     }
@@ -491,7 +720,7 @@ interface PerpLegCost {
 }
 
 /** Signed-against-the-taker crossing cost of `qty` on one side, in USD. */
-function crossCostUsd(
+export function crossCostUsd(
   book: NormalizedBook,
   side: 'BUY' | 'SELL',
   qty: number,
@@ -501,6 +730,26 @@ function crossCostUsd(
   if (!walk) return null;
   const perUnit = side === 'BUY' ? walk.avgPrice - mid : mid - walk.avgPrice;
   return { costUsd: perUnit * qty, exhausted: walk.exhausted };
+}
+
+/** The largest single perp order the slippage model walks a book for. A bigger
+ * leg is assumed TWAP'd in clips of this size, each crossing a refilled book —
+ * so it pays the clip's crossing RATE on the full notional. A book walk's
+ * average cost per unit never falls with size, so this can only lower the
+ * estimate, never raise it. Mirrored in web/src/api/queries.ts. */
+export const PERP_SLIPPAGE_CLIP_USD = 1_000_000;
+
+/** `crossCostUsd` for a USD notional, walked at most one clip deep and scaled
+ * to the whole notional (see PERP_SLIPPAGE_CLIP_USD). */
+export function clippedCrossCostUsd(
+  book: NormalizedBook,
+  side: 'BUY' | 'SELL',
+  notionalUsd: number,
+  mid: number,
+): { costUsd: number; exhausted: boolean } | null {
+  const clipUsd = Math.min(notionalUsd, PERP_SLIPPAGE_CLIP_USD);
+  const clip = crossCostUsd(book, side, clipUsd / mid, mid);
+  return clip && { ...clip, costUsd: clip.costUsd * (notionalUsd / clipUsd) };
 }
 
 /** venueBooks key for a leg. A leg without a live CrossEx symbol falls back to
@@ -548,14 +797,13 @@ function perpLegCost(
     );
     return cost;
   }
-  const qty = notionalUsd / touch.mid;
-  const entry = crossCostUsd(book, side === 'SHORT' ? 'SELL' : 'BUY', qty, touch.mid);
-  const exit = crossCostUsd(book, side === 'SHORT' ? 'BUY' : 'SELL', qty, touch.mid);
+  const entry = clippedCrossCostUsd(book, side === 'SHORT' ? 'SELL' : 'BUY', notionalUsd, touch.mid);
+  const exit = clippedCrossCostUsd(book, side === 'SHORT' ? 'BUY' : 'SELL', notionalUsd, touch.mid);
   cost.entrySlipUsd = entry ? entry.costUsd : null;
   cost.exitSlipUsd = exit ? exit.costUsd : null;
   if (entry?.exhausted || exit?.exhausted) {
     reasons.push(
-      `The ${leg.crossexVenue} ${label} book runs out of depth before ${usd(notionalUsd)} — its slippage estimate extrapolates the last level.`,
+      `The ${leg.crossexVenue} ${label} book runs out of depth before ${usd(Math.min(notionalUsd, PERP_SLIPPAGE_CLIP_USD))} — its slippage estimate extrapolates the last level.`,
     );
   }
   if (!entry || !exit) {
@@ -619,17 +867,45 @@ interface GroupContext {
   collateralPriceUsd: number | null;
 }
 
-function toLeg(build: MarketRowBuild, side: 'short' | 'long'): OpportunityLeg {
-  const exec = side === 'short' ? build.short : build.long;
+function toLeg(build: MarketRowBuild): OpportunityLeg {
   return {
-    marketId: build.row.marketId,
     venue: build.row.venue,
     crossexVenue: build.row.crossexVenue as string,
     crossexSymbol: build.row.crossexSymbol as string,
     base: build.row.base,
+  };
+}
+
+function spreadPerpLeg(venue: string, build: MarketRowBuild, input: BuildOpportunitiesInput): OpportunityLeg {
+  return {
+    venue: prettyVenue(venue),
+    crossexVenue: venue,
+    crossexSymbol: (input.symbolsByVenueBase.get(`${venue}:${build.row.base}`) ?? null) as string,
+    base: build.row.base,
+  };
+}
+
+interface BorosLegBuild {
+  build: MarketRowBuild;
+  side: SpreadSide;
+}
+
+const borosTakerRate = (m: BorosMarket, takerFeeOverride: number | undefined): number =>
+  takerFeeOverride !== undefined && takerFeeOverride >= 0 ? takerFeeOverride : m.takerFeeRate;
+
+const signedApr = (side: SpreadSide, apr: number): number => (side === 'SHORT' ? apr : -apr);
+
+function toBorosLeg({ build, side }: BorosLegBuild, takerFeeOverride: number | undefined): OpportunityBorosLeg {
+  const exec = side === 'SHORT' ? build.short : build.long;
+  return {
+    marketId: build.row.marketId,
+    side,
+    venue: build.row.venue,
+    spreadVenues: build.market.spreadVenues,
     midApr: build.row.midApr,
     execApr: exec ? exec.apr : null,
     settleFeeApr: build.market.settleFeeApr,
+    takerFeeRate: borosTakerRate(build.market, takerFeeOverride),
   };
 }
 
@@ -648,29 +924,35 @@ function depthReason(
   if (!exec) {
     return `No Boros order book for ${build.row.name} (market #${build.row.marketId}) — its ${sideLabel} rate at ${usd(notionalUsd)} is unknown.`;
   }
-  return `The Boros book on ${build.row.name} (market #${build.row.marketId}) only has ${usd(exec.filledUsd ?? 0)} of ${sideLabel} depth — ${usd(notionalUsd)} is needed to lock this leg.`;
+  return `The Boros book on ${build.row.name} (market #${build.row.marketId}) only has ${usd(exec.filledUsd ?? 0)} of ${sideLabel} depth — ${usd(notionalUsd)} is needed to lock this rate.`;
 }
 
 function buildPair(
   ctx: GroupContext,
-  a: MarketRowBuild,
-  b: MarketRowBuild,
+  shortLeg: OpportunityLeg,
+  longLeg: OpportunityLeg,
+  boros: BorosLegBuild[],
   input: BuildOpportunitiesInput,
   options: BuildOpportunitiesOptions,
 ): OpportunityPair {
   const { notionalUsd, entryMode, exitMode, takerFeeOverride } = options;
   const reasons: string[] = [];
-  const shortLeg = toLeg(a, 'short');
-  const longLeg = toLeg(b, 'long');
+  const borosLegs = boros.map((leg) => toBorosLeg(leg, takerFeeOverride));
 
   // --- Boros side ----------------------------------------------------------
-  const grossSpreadApr = a.row.midApr - b.row.midApr;
-  const shortDepth = depthReason(a, a.short, 'receive-fixed', ctx, notionalUsd);
-  const longDepth = depthReason(b, b.long, 'pay-fixed', ctx, notionalUsd);
-  if (shortDepth) reasons.push(shortDepth);
-  if (longDepth) reasons.push(longDepth);
-  const lockable = a.short && b.long && !a.short.insufficient && !b.long.insufficient;
-  const execSpreadApr = lockable ? a.short!.apr - b.long!.apr : null;
+  const grossSpreadApr = borosLegs.reduce((sum, leg) => sum + signedApr(leg.side, leg.midApr), 0);
+  let lockable = true;
+  for (const { build, side } of boros) {
+    const exec = side === 'SHORT' ? build.short : build.long;
+    const depth = depthReason(build, exec, side === 'SHORT' ? 'receive-fixed' : 'pay-fixed', ctx, notionalUsd);
+    if (depth) {
+      reasons.push(depth);
+      lockable = false;
+    }
+  }
+  const execSpreadApr = lockable
+    ? borosLegs.reduce((sum, leg) => sum + signedApr(leg.side, leg.execApr as number), 0)
+    : null;
   const borosImpactApr = execSpreadApr === null ? null : grossSpreadApr - execSpreadApr;
 
   // --- Perp legs -----------------------------------------------------------
@@ -696,11 +978,8 @@ function buildPair(
 
   // --- Costs ---------------------------------------------------------------
   const notionalYears = notionalUsd * ctx.yearsToMaturity;
-  const borosTakerRate = (m: BorosMarket): number =>
-    takerFeeOverride !== undefined && takerFeeOverride >= 0 ? takerFeeOverride : m.takerFeeRate;
-  const borosTakerFeeUsd =
-    (borosTakerRate(a.market) + borosTakerRate(b.market)) * notionalYears;
-  const borosSettleFeeUsd = (a.market.settleFeeApr + b.market.settleFeeApr) * notionalYears;
+  const borosTakerFeeUsd = borosLegs.reduce((sum, leg) => sum + leg.takerFeeRate, 0) * notionalYears;
+  const borosSettleFeeUsd = borosLegs.reduce((sum, leg) => sum + leg.settleFeeApr, 0) * notionalYears;
   const perpParts = [entry.feesUsd, entry.slippageUsd, exit.feesUsd, exit.slippageUsd];
   const totalUsd = perpParts.some((p) => p === null)
     ? null
@@ -737,29 +1016,36 @@ function buildPair(
       );
       return null;
     }
-    const lev = input.leverageMaxBySymbol.get(leg.crossexSymbol);
-    if (lev === undefined || !Number.isFinite(lev) || lev <= 0) {
+    const limit = input.positionLimitBySymbol.get(leg.crossexSymbol);
+    if (!limit) {
       reasons.push(
         `No max leverage for ${leg.crossexVenue} ${leg.crossexSymbol} — that perp leg's initial margin can't be modelled, so the capital and the APR on capital are unknown.`,
       );
       return null;
     }
-    return lev;
+    if (notionalUsd > limit.maxUsd) {
+      reasons.push(
+        `${usd(notionalUsd)} is above the ${usd(limit.maxUsd)} limit for ${leg.crossexVenue} ${leg.crossexSymbol}, ${LIMIT_NOTE}.`,
+      );
+      return null;
+    }
+    return limit.leverage;
   };
 
   const shortLeverageMax = leverageMaxOf(shortLeg);
   const longLeverageMax = leverageMaxOf(longLeg);
   const capital: OpportunityCapitalBreakdown = {
-    borosShortImUsd: borosIm(a, shortLeg.execApr),
-    borosLongImUsd: borosIm(b, longLeg.execApr),
+    borosIms: boros.map(({ build }, i) => ({
+      marketId: build.row.marketId,
+      imUsd: borosIm(build, borosLegs[i].execApr),
+    })),
     perpShortImUsd: perpInitialMarginUsd(notionalUsd, shortLeverageMax),
     perpLongImUsd: perpInitialMarginUsd(notionalUsd, longLeverageMax),
     shortLeverageMax,
     longLeverageMax,
   };
   const capitalParts = [
-    capital.borosShortImUsd,
-    capital.borosLongImUsd,
+    ...capital.borosIms.map((leg) => leg.imUsd),
     capital.perpShortImUsd,
     capital.perpLongImUsd,
   ];
@@ -779,10 +1065,12 @@ function buildPair(
     base: shortLeg.base === longLeg.base ? shortLeg.base : ctx.plan.underlying,
     shortLeg,
     longLeg,
+    borosLegs,
     grossSpreadApr,
     execSpreadApr,
     borosImpactApr,
     makerLeg: entry.makerLeg,
+    notionalUsd,
     costs: {
       borosTakerFeeUsd,
       borosSettleFeeUsd,
@@ -852,7 +1140,13 @@ export function buildOpportunities(
       );
     }
 
-    const builds = plan.markets.map((m) => buildMarketRow(m, input, options, collateralPriceUsd));
+    // Walked once at the shared notional; under a capital target each pair
+    // walks its own books at its own notional (`price` below).
+    const rowSize = options.capitalUsd !== undefined ? null : options.notionalUsd;
+    const builds = plan.markets.map((m) => buildMarketRow(m, input, options, collateralPriceUsd, rowSize));
+    const spreadBuilds = plan.spreads
+      .filter((m) => m.state === 'Normal')
+      .map((m) => buildMarketRow(m, input, options, collateralPriceUsd, rowSize));
     for (const build of builds) {
       if (!build.row.crossexVenue) {
         groupWarnings.push(
@@ -864,6 +1158,25 @@ export function buildOpportunities(
         );
       }
     }
+
+    // Every Boros book is walked at the notional the pair is PRICED at: the
+    // rate a leg locks moves with size.
+    const price = (shortLeg: OpportunityLeg, longLeg: OpportunityLeg, boros: BorosLegBuild[]): OpportunityPair => {
+      const at = (notionalUsd: number) => {
+        const o = { ...options, notionalUsd };
+        const sized = boros.map((l) => ({
+          ...l,
+          build: buildMarketRow(l.build.market, input, o, collateralPriceUsd, notionalUsd),
+        }));
+        return buildPair(ctx, shortLeg, longLeg, sized, input, o);
+      };
+      const maxNotional = Math.min(
+        ...[shortLeg, longLeg].map(
+          (leg) => (leg.crossexSymbol && input.positionLimitBySymbol.get(leg.crossexSymbol)?.maxUsd) || Infinity,
+        ),
+      ) * PLAN_SHARE;
+      return priceAtSize(at, options, maxNotional);
+    };
 
     const pairs: OpportunityPair[] = [];
     // A mapped venue pairs even without a live CrossEx symbol (Gate down or
@@ -877,8 +1190,35 @@ export function buildOpportunities(
         const b = tradable[j];
         if (directionApr(a, options) <= directionApr(b, options)) continue;
         if (a.row.crossexVenue === b.row.crossexVenue) continue;
-        pairs.push(buildPair(ctx, a, b, input, options));
+        const venues = [a.row.crossexVenue, b.row.crossexVenue];
+        // A tradable spread replaces the two singles, even with an empty book.
+        // A paused or close-only one cannot open, so the singles stand.
+        if (plan.spreads.some((m) => m.state === 'Normal' && m.spreadVenues?.every((v) => venues.includes(v)))) continue;
+        const boros: BorosLegBuild[] = [
+          { build: a, side: 'SHORT' },
+          { build: b, side: 'LONG' },
+        ];
+        pairs.push(price(toLeg(a), toLeg(b), boros));
       }
+    }
+    for (const build of spreadBuilds) {
+      const venues = build.market.spreadVenues;
+      const rate = directionApr(build, options);
+      if (!venues || !venues.every((v) => input.crossexVenues.has(v))) continue;
+      // A spread at exactly 0 is still the pair's one route (the singles were
+      // skipped for it), so it keeps the first-venue-short side, not no side.
+      const side: SpreadSide = rate >= 0 ? 'SHORT' : 'LONG';
+      const [shortVenue, longVenue] = side === 'SHORT' ? venues : [venues[1], venues[0]];
+      const shortLeg = spreadPerpLeg(shortVenue, build, input);
+      const longLeg = spreadPerpLeg(longVenue, build, input);
+      for (const leg of [shortLeg, longLeg]) {
+        if (!leg.crossexSymbol) {
+          groupWarnings.push(
+            `No live CrossEx ${leg.crossexVenue} symbol for ${leg.base} — ${build.row.name} can't carry a hedge leg here.`,
+          );
+        }
+      }
+      pairs.push(price(shortLeg, longLeg, [{ build, side }]));
     }
     pairs.sort(
       (x, y) =>
@@ -922,7 +1262,8 @@ export function buildOpportunities(
     groups,
     meta: {
       asOfSec: input.nowSec,
-      notionalUsd: options.notionalUsd,
+      notionalUsd: options.capitalUsd !== undefined ? null : options.notionalUsd,
+      capitalUsd: options.capitalUsd,
       borosEntry: options.borosEntry,
       entryMode: options.entryMode,
       exitMode: options.exitMode,

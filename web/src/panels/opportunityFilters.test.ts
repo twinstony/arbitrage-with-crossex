@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import type { OpportunityGroup, OpportunityPair, Rebate } from '../api/types';
 import {
+  makeOpportunityBorosLeg,
   makeOpportunityGroup,
   makeOpportunityLeg,
   makeOpportunityPair,
@@ -46,16 +47,19 @@ function pair(
   longVenue: string,
   over: Partial<OpportunityPair> = {},
 ): OpportunityPair {
-  const leg = (side: 'short' | 'long', venue: string) =>
+  const leg = (venue: string) =>
     makeOpportunityLeg({
-      marketId: marketIdFor(side, venue),
       venue,
       crossexVenue: venue,
       crossexSymbol: `${venue}_FUTURE_ETH_${venue === 'HYPERLIQUID' ? 'USDC' : 'USDT'}`,
     });
   return makeOpportunityPair({
-    shortLeg: leg('short', shortVenue),
-    longLeg: leg('long', longVenue),
+    shortLeg: leg(shortVenue),
+    longLeg: leg(longVenue),
+    borosLegs: [
+      makeOpportunityBorosLeg({ marketId: marketIdFor('short', shortVenue), venue: shortVenue }),
+      makeOpportunityBorosLeg({ marketId: marketIdFor('long', longVenue), side: 'LONG', venue: longVenue }),
+    ],
     netFixedAprOnCapital: apr,
     ...over,
   });
@@ -92,6 +96,21 @@ describe('toRows', () => {
     expect(toRows([group])).toHaveLength(1);
   });
 
+  it('counts every pair it leaves out: unpriced, NaN and priced losses', () => {
+    const group = makeOpportunityGroup({
+      pairs: [
+        pair(0.09, 'HYPERLIQUID', 'BINANCE'),
+        pair(null, 'HYPERLIQUID', 'GATE'),
+        pair(-0.01, 'BYBIT', 'GATE'),
+        pair(-0.02, 'OKX', 'BINANCE'),
+      ],
+    });
+    const stats = { hidden: 0 };
+
+    expect(toRows([group], undefined, undefined, null, stats)).toHaveLength(1);
+    expect(stats.hidden).toBe(3);
+  });
+
   it('ranks across groups on the APR, not on the server’s per-group order', () => {
     const eth = makeOpportunityGroup({
       tokenId: 3,
@@ -115,7 +134,7 @@ describe('toRows', () => {
     expect(rows[0].venueKeys).toEqual(['HYPERLIQUID', 'BINANCE']);
     expect(rows[0].asset).toBe('ETH');
     expect(rows[0].days).toBe(30);
-    expect(rows[0].key).toContain(String(rows[0].pair.shortLeg.marketId));
+    expect(rows[0].key).toContain(String(rows[0].pair.borosLegs[0].marketId));
   });
 
   it('keys the asset on the cohort underlying, never a leg ticker', () => {
@@ -145,14 +164,15 @@ describe('toRows', () => {
     const netFixedApr = execSpreadApr - totalUsd / OPP_NT;
     const estProfitUsd = netFixedApr * OPP_NT;
     const losing = makeOpportunityPair({
-      shortLeg: makeOpportunityLeg({ marketId: 5000, settleFeeApr: 0.01 }),
       longLeg: makeOpportunityLeg({
-        marketId: 5001,
         venue: 'BINANCE',
         crossexVenue: 'BINANCE',
         crossexSymbol: 'BINANCE_FUTURE_ETH_USDT',
-        settleFeeApr: 0.01,
       }),
+      borosLegs: [
+        makeOpportunityBorosLeg({ marketId: 5000, settleFeeApr: 0.01 }),
+        makeOpportunityBorosLeg({ marketId: 5001, side: 'LONG', venue: 'BINANCE', settleFeeApr: 0.01 }),
+      ],
       execSpreadApr,
       costs: { ...base.costs, totalUsd, annualizedApr: totalUsd / OPP_NT },
       netFixedApr,
@@ -175,7 +195,7 @@ describe('toRows', () => {
       marketIds: null,
       active: true,
     };
-    const rows = toRows([group], undefined, undefined, { config: rebate, notionalUsd: OPP_NOTIONAL });
+    const rows = toRows([group], undefined, undefined, rebate);
     expect(rows).toHaveLength(1);
     const creditedNet = execSpreadApr - (totalUsd - 0.016 * OPP_NT) / OPP_NT; // +1.5%
     expect(rows[0].apr).toBeCloseTo((creditedNet * OPP_NT) / ((base.capitalUsd as number) * years), 9);
@@ -191,14 +211,15 @@ describe('toRows', () => {
     const totalUsd = 0.021 * OPP_NT;
     const netFixedApr = 0.02 - totalUsd / OPP_NT;
     const losing = makeOpportunityPair({
-      shortLeg: makeOpportunityLeg({ marketId: 5000, settleFeeApr: 0.01 }),
       longLeg: makeOpportunityLeg({
-        marketId: 5001,
         venue: 'BINANCE',
         crossexVenue: 'BINANCE',
         crossexSymbol: 'BINANCE_FUTURE_ETH_USDT',
-        settleFeeApr: 0.01,
       }),
+      borosLegs: [
+        makeOpportunityBorosLeg({ marketId: 5000, settleFeeApr: 0.01 }),
+        makeOpportunityBorosLeg({ marketId: 5001, side: 'LONG', venue: 'BINANCE', settleFeeApr: 0.01 }),
+      ],
       execSpreadApr: 0.02,
       costs: { ...base.costs, totalUsd, annualizedApr: totalUsd / OPP_NT },
       netFixedApr,
@@ -218,7 +239,7 @@ describe('toRows', () => {
       [makeOpportunityGroup({ pairs: [losing] })],
       undefined,
       undefined,
-      { config: rebate, notionalUsd: OPP_NOTIONAL },
+      rebate,
     );
     expect(rows).toHaveLength(0);
   });

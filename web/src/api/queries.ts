@@ -10,10 +10,14 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
+import { t } from '../i18n';
 import { del, fetchJson, patchJson, postJson, putJson } from './client';
 import { useTabActive } from '../components/TabBar';
+import { useToast } from '../components/Toast';
 import { uuid } from '../lib/uuid';
 import type {
+  AssetBorosMargin,
+  AssetViewPrefs,
   AssetViewResponse,
   BorosCancelAndCloseResult,
   DealAlert,
@@ -54,7 +58,6 @@ import type {
   TransferView,
   VenueFees,
   UpdateStatus,
-  TopUpGasResponse,
   RunUpdateResponse,
   UpdateProgress,
 } from './types';
@@ -73,11 +76,17 @@ export const qk = {
   symbolDetail: (symbol: string) => ['symbolDetail', symbol] as const,
   assetView: (address: string, since: number | undefined, legSince = '') =>
     ['assetView', address, since, legSince] as const,
+  assetPrefs: (book: string) => ['assetPrefs', book] as const,
   borosAgent: ['boros', 'agent'] as const,
   rebate: ['boros', 'rebate'] as const,
   borosPairContext: (address: string) => ['boros', 'pair', 'context', address] as const,
-  opportunities: (notionalUsd: number, borosEntry: BorosEntryMode, entryMode: EntryMode, exitMode: ExitMode) =>
-    ['opportunities', notionalUsd, borosEntry, entryMode, exitMode] as const,
+  opportunities: (
+    sizeBy: OpportunitySizeBy,
+    sizeUsd: number,
+    borosEntry: BorosEntryMode,
+    entryMode: EntryMode,
+    exitMode: ExitMode,
+  ) => ['opportunities', sizeBy, sizeUsd, borosEntry, entryMode, exitMode] as const,
   deal: (id: string) => ['deal', id] as const,
   activeDeals: ['deals', 'active'] as const,
   alerts: ['alerts'] as const,
@@ -167,6 +176,20 @@ function assetViewSearch(since: number | undefined, legSince: string): string {
 /** Asset-grouped tracking view: venue-reported lifetime sums per asset since
  * `since` (0 = all time). Same address-switch doctrine as useStrategy:
  * deliberately NO keepPreviousData across keys. */
+/**
+ * Just the Boros accounts' margin, for the header's account status on every
+ * tab — the asset view carries the same rows but is far heavier to poll.
+ */
+export function useBorosMargin(address: string | null) {
+  return useQuery({
+    queryKey: ['borosMargin', address ?? ''] as const,
+    queryFn: () =>
+      fetchJson<{ borosMargin: AssetBorosMargin[] }>(`/boros/margin/${encodeURIComponent(address ?? '')}`),
+    enabled: Boolean(address),
+    refetchInterval: 30_000,
+  });
+}
+
 export function useAssetView(address: string | null, since?: number, legSince = '') {
   const shown = useTabActive();
   return useQuery({
@@ -178,6 +201,82 @@ export function useAssetView(address: string | null, since?: number, legSince = 
     enabled: (query) => Boolean(address) && canFetch(shown, query),
     refetchInterval: shown ? 30_000 : false,
   });
+}
+
+export type AssetPrefsPatch = {
+  [K in keyof AssetViewPrefs]?: Record<string, AssetViewPrefs[K][string] | null>;
+};
+
+const PREFS_SECTIONS = ['sinceByAsset', 'exclusions', 'legSince'] as const;
+
+const assetPrefsPath = (book: string): string => `/asset-prefs/${encodeURIComponent(book)}`;
+
+function mergeAssetPrefs(prev: AssetViewPrefs, patch: AssetPrefsPatch): AssetViewPrefs {
+  const next: AssetViewPrefs = {
+    ...prev,
+    sinceByAsset: { ...prev.sinceByAsset },
+    exclusions: { ...prev.exclusions },
+    legSince: { ...prev.legSince },
+  };
+  for (const section of PREFS_SECTIONS) {
+    const target: Record<string, unknown> = next[section];
+    for (const [key, value] of Object.entries(patch[section] ?? {})) {
+      if (value === null) delete target[key];
+      else target[key] = value;
+    }
+  }
+  return next;
+}
+
+export function useAssetPrefs(book: string, enabled = true) {
+  return useQuery({
+    queryKey: qk.assetPrefs(book),
+    queryFn: () => fetchJson<AssetViewPrefs & { unreadable?: true }>(assetPrefsPath(book)),
+    enabled,
+    refetchOnWindowFocus: true,
+  });
+}
+
+export function usePatchAssetPrefs(book: string) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const key = qk.assetPrefs(book);
+  return useMutation({
+    mutationKey: key,
+    mutationFn: async (patch: AssetPrefsPatch) => {
+      await importSettled;
+      return patchJson<AssetViewPrefs>(assetPrefsPath(book), patch);
+    },
+    onMutate: async (patch) => {
+      await qc.cancelQueries({ queryKey: key });
+      qc.setQueryData<AssetViewPrefs>(key, (prev) => (prev ? mergeAssetPrefs(prev, patch) : prev));
+    },
+    onSuccess: (saved) => {
+      if (qc.isMutating({ mutationKey: key }) !== 1) return;
+      qc.setQueryData<AssetViewPrefs & { unreadable?: true }>(key, (prev) =>
+        prev?.unreadable ? { ...saved, unreadable: true } : saved,
+      );
+    },
+    onError: () => {
+      toast.push('error', t('app.api.saveFailed'), { key: 'asset-prefs-save' });
+      void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+const IMPORT_TIMEOUT_MS = 10_000;
+
+let importSettled: Promise<void> = Promise.resolve();
+
+export function importAssetPrefs(raw: unknown): Promise<void> {
+  const run = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(t('app.api.importTimeout'))), IMPORT_TIMEOUT_MS);
+    postJson<unknown>('/asset-prefs/import', raw)
+      .then(() => resolve(), reject)
+      .finally(() => clearTimeout(timer));
+  });
+  importSettled = run.catch(() => undefined);
+  return run;
 }
 
 /** One asset-view fetch per DISTINCT window — the start date is per asset,
@@ -217,8 +316,13 @@ export function useAssetViewWindows(
   return { bySince, errorBySince, results, distinct };
 }
 
+/** What the size knob sets: each leg's notional, or the capital every pair
+ * is sized to (the server solves each pair's own notional from it). */
+export type OpportunitySizeBy = 'capital' | 'notional';
+
 export interface OpportunitiesParams {
-  notionalUsd: number;
+  sizeBy: OpportunitySizeBy;
+  sizeUsd: number;
   borosEntry: BorosEntryMode;
   entryMode: EntryMode;
   exitMode: ExitMode;
@@ -228,6 +332,12 @@ export interface OpportunitiesParams {
  * a 400, so the hook must not send it. */
 export const OPPORTUNITY_NOTIONAL_MIN = 1_000;
 export const OPPORTUNITY_NOTIONAL_MAX = 100_000_000;
+export const OPPORTUNITY_CAPITAL_MIN = 100;
+export const OPPORTUNITY_CAPITAL_MAX = 100_000_000;
+
+/** Mirror of PERP_SLIPPAGE_CLIP_USD (src/core/boros/opportunities.ts): above
+ * this per-leg notional, perp slippage is priced at this order size's rate. */
+export const PERP_SLIPPAGE_CLIP_USD = 1_000_000;
 
 /** Mirror of the server's simulated CrossEx fee tiers
  * (src/core/estimate/crossexFeeTiers.ts) — anything else is a 400. */
@@ -237,12 +347,14 @@ export const OPPORTUNITY_FEE_TIERS = Array.from(
 ) as readonly `vip${number}`[];
 export type OpportunityFeeTier = (typeof OPPORTUNITY_FEE_TIERS)[number];
 
-export function isValidOpportunityNotional(notionalUsd: number): boolean {
-  return (
-    Number.isFinite(notionalUsd) &&
-    notionalUsd >= OPPORTUNITY_NOTIONAL_MIN &&
-    notionalUsd <= OPPORTUNITY_NOTIONAL_MAX
-  );
+export const opportunitySizeBounds = (sizeBy: OpportunitySizeBy): { min: number; max: number } =>
+  sizeBy === 'capital'
+    ? { min: OPPORTUNITY_CAPITAL_MIN, max: OPPORTUNITY_CAPITAL_MAX }
+    : { min: OPPORTUNITY_NOTIONAL_MIN, max: OPPORTUNITY_NOTIONAL_MAX };
+
+export function isValidOpportunitySize(sizeBy: OpportunitySizeBy, usd: number): boolean {
+  const { min, max } = opportunitySizeBounds(sizeBy);
+  return Number.isFinite(usd) && usd >= min && usd <= max;
 }
 
 /** Forward-looking fixed-return opportunities across the Boros arb groups.
@@ -252,12 +364,13 @@ export function isValidOpportunityNotional(notionalUsd: number): boolean {
  * `isPlaceholderData` to dim them). */
 export function useOpportunities(p: OpportunitiesParams) {
   const search =
-    `?notionalUsd=${p.notionalUsd}&borosEntry=${p.borosEntry}` + `&entryMode=${p.entryMode}&exitMode=${p.exitMode}`;
+    `?${p.sizeBy === 'capital' ? 'capitalUsd' : 'notionalUsd'}=${p.sizeUsd}&borosEntry=${p.borosEntry}` +
+    `&entryMode=${p.entryMode}&exitMode=${p.exitMode}`;
   const shown = useTabActive();
   return useQuery({
-    queryKey: qk.opportunities(p.notionalUsd, p.borosEntry, p.entryMode, p.exitMode),
+    queryKey: qk.opportunities(p.sizeBy, p.sizeUsd, p.borosEntry, p.entryMode, p.exitMode),
     queryFn: () => fetchJson<OpportunitiesResult>(`/opportunities${search}`),
-    enabled: (query) => isValidOpportunityNotional(p.notionalUsd) && canFetch(shown, query),
+    enabled: (query) => isValidOpportunitySize(p.sizeBy, p.sizeUsd) && canFetch(shown, query),
     refetchInterval: shown ? 12_000 : false,
     placeholderData: keepPreviousData,
   });
@@ -372,6 +485,7 @@ export function useSymbolDetail(symbol: string | null) {
     queryFn: () => fetchJson<SymbolDetail>(`/symbols/${encodeURIComponent(symbol ?? '')}`),
     enabled: Boolean(symbol),
     staleTime: 300_000,
+    refetchInterval: (q) => (q.state.data && !(q.state.data.leverageMax > 0) ? 10_000 : false),
   });
 }
 
@@ -406,6 +520,7 @@ export function useDealView(id: string | null) {
     void qc.invalidateQueries({ queryKey: qk.positions });
     void qc.invalidateQueries({ queryKey: ['assetView'] });
     void qc.invalidateQueries({ queryKey: qk.account });
+    void qc.invalidateQueries({ queryKey: qk.openOrders });
   }, [id, mode, qc]);
 
   return query;
@@ -466,7 +581,11 @@ export function useRebalance() {
     queryKey: qk.rebalance,
     queryFn: () => fetchJson<RebalanceView>('/rebalance'),
     enabled: (query) => canFetch(shown, query),
-    refetchInterval: shown ? (q) => (q.state.data?.job?.status === 'running' ? 1_000 : 4_000) : false,
+    // 10 s between quotes while idle: at 4 s the routes moved before a
+    // trader could pick one. The server re-prices at send
+    // and refuses a fee that rose past its tolerance, so a slower quote
+    // cannot send a worse move than the one shown.
+    refetchInterval: shown ? (q) => (q.state.data?.job?.status === 'running' ? 1_000 : 10_000) : false,
     refetchIntervalInBackground: true,
   });
 }
@@ -490,7 +609,7 @@ export function useCustomPlan(custom: CustomMove | null) {
       ),
     enabled: live,
     placeholderData: keepPreviousData,
-    refetchInterval: 4_000,
+    refetchInterval: 10_000,
   });
 }
 
@@ -590,7 +709,10 @@ export function useBorosPairContext(address: string | null, active = true) {
   const shown = tabShown && active;
   return useQuery({
     queryKey: qk.borosPairContext(address ?? ''),
-    queryFn: () => fetchJson<BorosPairContext>(`/boros/pair/context?address=${address}`),
+    queryFn: () =>
+      fetchJson<BorosPairContext>(
+        `/boros/pair/context?address=${encodeURIComponent(address ?? '')}`,
+      ),
     enabled: (query) => Boolean(address) && canFetch(shown, query),
     placeholderData: keepPreviousData,
     refetchInterval: shown ? 15_000 : false,
@@ -637,7 +759,9 @@ export function useExecuteBorosPair() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['boros', 'pair', 'context'] });
       void qc.invalidateQueries({ queryKey: ['assetView'] });
-      void qc.invalidateQueries({ queryKey: qk.positions });
+      // The header margin reads the same server entry the trade just refreshed.
+      // CrossEx positions are left alone: a Boros trade cannot change them.
+      void qc.invalidateQueries({ queryKey: ['borosMargin'] });
     },
   });
 }
@@ -649,13 +773,13 @@ export function useExecuteBorosPair() {
  * The whole request is the key, so any field change is a different quote, and
  * a stale quote never survives a remount (gcTime 0).
  */
-export function useBorosRollSimulation(req: BorosRollRequest | null, enabled = true) {
+export function useBorosRollSimulation(req: BorosRollRequest | null, enabled = true, refetchInterval = 4_000) {
   return useQuery({
     queryKey: ['boros', 'roll', 'simulate', JSON.stringify(req)] as const,
     queryFn: () => postJson<BorosRollSimulateResponse>('/boros/roll/simulate', req),
     enabled: Boolean(req) && enabled,
     placeholderData: keepPreviousData,
-    refetchInterval: 4_000,
+    refetchInterval,
     gcTime: 0,
   });
 }
@@ -671,26 +795,9 @@ export function useExecuteBorosRoll() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['boros', 'pair', 'context'] });
       void qc.invalidateQueries({ queryKey: ['assetView'] });
-      void qc.invalidateQueries({ queryKey: qk.positions });
-    },
-  });
-}
-
-export function useTopUpGas() {
-  const qc = useQueryClient();
-  // One id per ATTEMPT-UNTIL-SUCCESS: a re-press after a lost response sends
-  // the same id, and the server answers from its memo instead of paying
-  // again. A success mints a fresh id for the next top-up.
-  const idRef = useRef<string | null>(null);
-  return useMutation({
-    mutationFn: ({ amountUsd, address }: { amountUsd: number; address: string }) => {
-      idRef.current ??= `gas-${uuid()}`.slice(0, 64);
-      return postJson<TopUpGasResponse>('/boros/pair/top-up-gas', { amountUsd, address, clientOrderId: idRef.current });
-    },
-    onSuccess: () => {
-      idRef.current = null;
-      void qc.invalidateQueries({ queryKey: ['boros', 'pair', 'simulate'] });
-      void qc.invalidateQueries({ queryKey: qk.borosAgent });
+      // The header margin reads the same server entry the trade just refreshed.
+      // CrossEx positions are left alone: a Boros trade cannot change them.
+      void qc.invalidateQueries({ queryKey: ['borosMargin'] });
     },
   });
 }
@@ -761,7 +868,9 @@ export function useBorosCancelAndClose() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['boros', 'pair', 'context'] });
       void qc.invalidateQueries({ queryKey: ['assetView'] });
-      void qc.invalidateQueries({ queryKey: qk.positions });
+      // The header margin reads the same server entry the trade just refreshed.
+      // CrossEx positions are left alone: a Boros trade cannot change them.
+      void qc.invalidateQueries({ queryKey: ['borosMargin'] });
     },
   });
 }

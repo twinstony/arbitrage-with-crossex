@@ -7,56 +7,99 @@
  *      per-leg exclusions for positions that aren't part of the farm.
  *   2. Lifetime PnL + capital since a user-chosen start date, from the
  *      venues' own records (open positions live, closed ones from history).
- *
- * Durable state is ONLY `crossex.assetView.v1` (start date + exclusions);
- * every number is a pure function of the venue feeds.
  */
-import { useMemo, useState } from 'react';
-import { useAccount, useAssetView, useAssetViewWindows, useBorosAgent, useFees, usePositions, useRebate } from '../../api/queries';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { Trans, useTranslation } from 'react-i18next';
+import { AccountsAlert } from '../accounts/AccountsUi';
+import {
+  importAssetPrefs,
+  useAccount,
+  useAssetPrefs,
+  useAssetView,
+  useAssetViewWindows,
+  useBorosAgent,
+  useFees,
+  usePatchAssetPrefs,
+  usePositions,
+  useRebate,
+  type AssetPrefsPatch,
+} from '../../api/queries';
+import type { AssetViewPrefs } from '../../api/types';
 import { EmptyState } from '../../components/EmptyState';
 import { QueryError } from '../../components/QueryError';
 import { TableSkeleton } from '../../components/Skeleton';
 import { SignedNumber } from '../../components/SignedNumber';
 import { fmtPct, fmtUsd, num } from '../../lib/fmt';
 import { lineFor as lineIn, liquidationLines } from '../../lib/liquidation';
-import { useBookId } from '../bookId';
+import { bookKey, useBookId } from '../bookId';
 import { short } from '../HomeControls';
 import { ConnectWalletButton } from '../../components/ConnectWalletButton';
 import { isSameAddress, useActiveWallet, useTrackedAddress } from '../trackedAddress';
-import { assetIsActive, deriveAsset, portfolioTotals, type AssetDerived } from './assetModel';
-import { legSinceParam, loadPrefs, savePrefs, type AssetViewPrefs } from './assetPrefsStore';
-import { AssetCard } from './AssetCard';
+import { assetIsActive, deriveAsset, SECONDS_IN_YEAR } from './assetModel';
+import { clearLegacyPrefs, dropLegacyKeys, legacyExclusionsFor, legSinceParam, readLegacyPrefs } from './assetPrefsStore';
+import { AssetCard, PortfolioBorosLegs } from './AssetCard';
+import { sizesForWholeExclusions } from './excludeLeg';
+import { Wallet } from 'lucide-react';
+
+const NO_PREFS: AssetViewPrefs = { sinceByAsset: {}, exclusions: {}, legSince: {} };
 
 export function AssetsHome() {
+  const { t } = useTranslation();
   const { address } = useTrackedAddress();
-  const gateHidden = useActiveWallet().viewOnly;
+  const viewOnly = useActiveWallet().viewOnly;
   const loggedInRoot = useBorosAgent().data?.root ?? null;
-  const bookId = useBookId(address);
+  const book = bookKey(useBookId(address));
 
-  const [prefs, setPrefs] = useState<AssetViewPrefs>(() => loadPrefs(bookId));
-  // A book switch swaps the whole prefs record — reload, don't carry over.
-  const [prefsBook, setPrefsBook] = useState(bookId);
-  if (prefsBook !== bookId) {
-    setPrefsBook(bookId);
-    setPrefs(loadPrefs(bookId));
-  }
-  /**
-   * FUNCTIONAL update. The leg-edit modal fires two writes on one Save
-   * (exclusion, then "counted from"); built off the render-time `prefs`
-   * the second spread the stale object and wiped the first — an exclusion
-   * that visibly saved and then was not there.
-   */
-  const update = (fn: (prev: AssetViewPrefs) => AssetViewPrefs) => {
-    setPrefs((prev) => {
-      const next = fn(prev);
-      savePrefs(bookId, next);
-      return next;
+  const [legacy, setLegacy] = useState<'none' | 'moving' | 'failed'>(() =>
+    readLegacyPrefs() === null ? 'none' : 'moving',
+  );
+  const moving = useRef(false);
+  useEffect(() => {
+    if (legacy !== 'moving' || moving.current) return;
+    moving.current = true;
+    importAssetPrefs(readLegacyPrefs()).then(
+      () => {
+        clearLegacyPrefs();
+        setLegacy('none');
+      },
+      () => setLegacy('failed'),
+    );
+  }, [legacy]);
+
+  const prefsQuery = useAssetPrefs(book, legacy !== 'moving' && address !== null);
+  const savePrefs = usePatchAssetPrefs(book);
+  const [legacyRev, bumpLegacy] = useReducer((n: number) => n + 1, 0);
+  const legacyExclusions = useMemo(
+    () => (legacy === 'failed' ? legacyExclusionsFor(book) : {}),
+    [legacy, book, legacyRev],
+  );
+  const prefs = useMemo(() => {
+    const saved = prefsQuery.data ?? NO_PREFS;
+    return legacy === 'failed' ? { ...saved, exclusions: { ...legacyExclusions, ...saved.exclusions } } : saved;
+  }, [prefsQuery.data, legacy, legacyExclusions]);
+  const save = (patch: AssetPrefsPatch) =>
+    savePrefs.mutate(patch, {
+      onSuccess: () => {
+        if (legacy !== 'failed') return;
+        dropLegacyKeys(book, patch);
+        bumpLegacy();
+      },
     });
-  };
 
   const legSince = legSinceParam(prefs.legSince);
   const query = useAssetView(address, undefined, legSince);
   const data = query.data;
+  const sized = useRef(new Set<string>());
+  useEffect(() => {
+    if (legacy === 'moving' || !data || !prefsQuery.data) return;
+    const legs = data.assets.flatMap((g) => g.borosOpen);
+    const fresh = Object.entries(sizesForWholeExclusions(prefsQuery.data.exclusions, legs)).filter(
+      ([key]) => !sized.current.has(`${book}|${key}`),
+    );
+    if (fresh.length === 0) return;
+    for (const [key] of fresh) sized.current.add(`${book}|${key}`);
+    save({ exclusions: Object.fromEntries(fresh) });
+  }, [legacy, data, prefsQuery.data, book]);
   // The account's own fee schedule (VIP tier) — prices the pairs' exit-fee
   // estimate; the model falls back to a flat rate while it loads.
   const feeRows = useFees().data;
@@ -74,7 +117,7 @@ export function AssetsHome() {
   );
   const windows = useAssetViewWindows(address, extraSinces, legSince);
 
-  const allDerived = useMemo(
+  const derived = useMemo(
     () =>
       (data?.assets ?? [])
         .map((g) => {
@@ -82,27 +125,23 @@ export function AssetsHome() {
           const win = stored !== undefined ? windows.bySince.get(stored) : undefined;
           const windowFailed = stored !== undefined && !win && windows.errorBySince.has(stored);
           const full = win ? (win.assets.find((a) => a.base === g.base) ?? { ...g, perpClosed: [], borosHistory: [] }) : g;
-          const group = gateHidden ? { ...full, perpOpen: [], perpClosed: [] } : full;
+          // A view-only wallet still sees the connected Gate account's perps:
+          // view-only blocks trading and the owner's own figures (the rebate,
+          // gated above), never the positions.
+          const group = full;
           const meta = win ?? data;
           const sinceSec = meta?.sinceSec ?? 0;
-          const d = deriveAsset(group, prefs.exclusions, sinceSec, meta?.nowSec ?? 0, feeRows, rebate);
-          const shown: AssetDerived = gateHidden ? { ...d, gaps: d.gaps.filter((gap) => gap.leg !== 'perp') } : d;
           return {
             group,
             sinceSec,
             storedSinceSec: stored,
             backfilling: meta?.coverage.backfilling === true,
             windowPending: stored !== undefined && !win && !windowFailed,
-            derived: shown,
+            derived: deriveAsset(group, prefs.exclusions, sinceSec, meta?.nowSec ?? 0, feeRows, rebate),
           };
-        })
-        .filter((a) => !gateHidden || a.group.borosOpen.length > 0 || a.group.borosHistory.length > 0),
-    [data, windows.bySince, windows.errorBySince, prefs.exclusions, prefs.sinceByAsset, feeRows, rebate, gateHidden],
+        }),
+    [data, windows.bySince, windows.errorBySince, prefs.exclusions, prefs.sinceByAsset, feeRows, rebate],
   );
-  const interestUsd = data?.interest?.available === true ? data!.interest!.paidUsd : 0;
-  const interestAvailable = data?.interest?.available === true;
-  const { carded: derived, totalPnlUsd: totalPnl, totalCapitalUsd: totalCapital, blendedApr } =
-    portfolioTotals(allDerived, interestUsd, data?.nowSec ?? 0);
 
   /**
    * "Hide inactive pairs": on by default, the list shows only assets with
@@ -112,6 +151,9 @@ export function AssetsHome() {
    * 2026-09-20). Not persisted: the default is the right start every time.
    */
   const [hideInactive, setHideInactive] = useState(true);
+  // Every asset's Boros legs, hidden ones included: a cross account's
+  // deposit covers them all whether or not their card is shown.
+  const borosLegs = useMemo(() => derived.flatMap(({ group }) => group.borosOpen.map((leg) => ({ base: group.base, leg }))), [derived]);
   const inactive = derived.filter((a) => !assetIsActive(a.group, prefs.exclusions, data?.nowSec ?? 0));
   const shown = hideInactive ? derived.filter((a) => !inactive.includes(a)) : derived;
 
@@ -143,24 +185,46 @@ export function AssetsHome() {
     return lineIn(liquidation, base);
   };
 
-
-
+  // Borrow interest is booked by the venue per LIABILITY COIN, not per
+  // market, so it cannot sit on a card: it is charged once, here, and the
+  // total then differs from the cards' sum by exactly this line.
+  const interestAvailable = data?.interest?.available === true;
+  const interestUsd = interestAvailable ? data!.interest!.paidUsd : 0;
+  const totalPnl = derived.reduce((s, a) => s + a.derived.totals.pnlUsd, 0) - interestUsd;
+  const totalCapital = derived.reduce((s, a) => s + a.derived.totals.capitalUsd, 0);
+  // Blended APR: Σpnl over Σ(capital · its own elapsed clock) — each asset
+  // keeps its clock, so a young asset doesn't dilute an old one's rate.
+  // Both sums cover the SAME assets: one with history but no capital would
+  // add PnL to the numerator while contributing zero capital-years, which
+  // silently inflates the rate.
+  const aprAgg = derived.reduce(
+    (s, a) => {
+      const d = a.derived;
+      if (d.clockStartSec === null || !data || !(d.totals.capitalUsd > 0)) return s;
+      return {
+        pnl: s.pnl + d.totals.pnlUsd,
+        capYears: s.capYears + d.totals.capitalUsd * ((data.nowSec - d.clockStartSec) / SECONDS_IN_YEAR),
+      };
+    },
+    { pnl: 0, capYears: 0 },
+  );
+  const blendedApr = aprAgg.capYears > 0 ? (aprAgg.pnl - interestUsd) / aprAgg.capYears : null;
   const header = (
     <div className="mb-4 flex flex-wrap items-baseline gap-2">
       <h2
         className="text-[16px] font-semibold leading-[19.36px] text-ink-50"
-        title="Every leg grouped by its underlying asset."
+        title={t('assets.home.headingTitle')}
       >
-        Funding farm by asset
+        {t('assets.home.heading')}
       </h2>
       {address && <span className="num text-xs text-ink-500">{short(address)}</span>}
       {address && (
         <label
           className="ml-auto flex cursor-pointer items-center gap-2 whitespace-nowrap text-xs text-ink-300"
-          title="Show only assets with an open leg. Account totals still include every asset."
+          title={t('assets.home.hideInactiveTitle')}
         >
           <input type="checkbox" className="chk" checked={hideInactive} onChange={(e) => setHideInactive(e.target.checked)} />
-          <span>Hide inactive pairs</span>
+          <span>{t('assets.home.hideInactive')}</span>
           {hideInactive && inactive.length > 0 && <span className="num text-ink-500">({inactive.length})</span>}
         </label>
       )}
@@ -172,9 +236,9 @@ export function AssetsHome() {
       <section>
         {header}
         <EmptyState
-          icon="✦"
-          title="Connect your wallet to see your farm by asset"
-          hint="The asset view groups every perp and Boros leg by its underlying coin and reports the venues' own lifetime numbers."
+          icon={<Wallet size={22} />}
+          title={t('assets.home.connectTitle')}
+          hint={t('assets.home.connectHint')}
           action={
             <div className="w-72 max-w-full">
               <ConnectWalletButton />
@@ -185,16 +249,23 @@ export function AssetsHome() {
     );
   }
 
-  if (query.isError) {
+  if (prefsQuery.isError || query.isError) {
     return (
       <section>
         {header}
-        <QueryError title="Couldn't load the asset view" error={query.error} onRetry={() => query.refetch()} />
+        <QueryError
+          title={t('assets.home.loadError')}
+          error={prefsQuery.error ?? query.error}
+          onRetry={() => {
+            if (prefsQuery.isError) void prefsQuery.refetch();
+            if (query.isError) void query.refetch();
+          }}
+        />
       </section>
     );
   }
 
-  if (!data) {
+  if (!data || !prefsQuery.data) {
     return (
       <section>
         {header}
@@ -203,13 +274,28 @@ export function AssetsHome() {
     );
   }
 
+  // Boros margin per bucket — shown even for a view-only wallet (the data is
+  // read-only) and even when nothing else is in the hero (collateral with no
+  // open leg still has a bucket).
+  const borosMargin = data.borosMargin ?? [];
+
   return (
     <section>
-      {gateHidden && address && loggedInRoot && (
+      {/* Account health lives on Accounts; here only a warning when needed. */}
+      <AccountsAlert />
+      {prefsQuery.data.unreadable && (
+        <p className="mb-4 text-xs text-ink-300">{t('assets.home.prefsUnreadable')}</p>
+      )}
+      {legacy === 'failed' && (
+        <p className="mb-4 text-xs text-ink-300">{t('assets.home.legacyFailed')}</p>
+      )}
+      {viewOnly && address && loggedInRoot && (
         <p className="mb-4 text-xs text-ink-400">
-          Viewing <span className="num text-ink-200">{short(address)}</span>, not logged in: read-only, Boros
-          positions only. Switch your wallet to the logged-in{' '}
-          <span className="num text-ink-200">{short(loggedInRoot)}</span> for Gate perps and trading.
+          <Trans
+            i18nKey="assets.home.viewOnly"
+            values={{ address: short(address), root: short(loggedInRoot) }}
+            components={{ addr: <span className="num text-ink-200" />, owner: <span className="num text-ink-200" /> }}
+          />
         </p>
       )}
 
@@ -221,33 +307,27 @@ export function AssetsHome() {
       {/* The mock gives the account summary the one info border and inner glow
           no other card wears, so it leads the tab instead of reading as the
           first of the per-asset cards. */}
-      {derived.length > 0 && (
+      {(derived.length > 0 || borosMargin.length > 0) && (
       <div
         className="mb-9 flex flex-wrap items-center justify-between gap-x-10 gap-y-6 rounded border border-info/60 bg-info/[0.06] px-8 py-[30px]"
         style={{ boxShadow: 'inset 0 0 92px rgba(96,121,255,0.14)' }}
       >
+        {derived.length > 0 && (
+        <>
         <div className="flex min-w-0 flex-col gap-2">
           <div
             className="tip-label w-fit text-[14px] font-normal leading-[16.94px] text-ink-300"
             title={
-              gateHidden
-                ? 'Boros legs only. Gate is not included.'
-                : interestAvailable
-                  ? 'What the farm kept, after borrow interest.'
-                  : 'The cards summed. Borrow interest could not be read, so it is not subtracted.'
+              interestAvailable
+                ? t('assets.home.totalPnlTitleWithInterest')
+                : t('assets.home.totalPnlTitleNoInterest')
             }
           >
-            {gateHidden ? (
-              <>
-                Boros PnL · <span className="num">{short(address)}</span>
-              </>
-            ) : (
-              'Total Account PnL'
-            )}
+            {t('assets.home.totalPnl')}
           </div>
           <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
             <span className="num text-[34px] font-bold leading-none tracking-[-0.01em]">
-              <SignedNumber value={totalPnl} format={fmtUsd} plus={false} />
+              <SignedNumber value={totalPnl} format={fmtUsd} />
             </span>
             {/* Only stated when the interest is actually known: with it
                 unreadable the total IS just the cards summed, and the phrase
@@ -261,15 +341,15 @@ export function AssetsHome() {
                   const byCoin = Object.entries(data?.interest?.byCoin ?? {});
                   return byCoin.length > 0
                     ? [
-                        'Borrow interest paid',
+                        t('assets.home.interestPaid'),
                         ...byCoin.map(([c, n]) => `${c}\t${num(n, 2)}`),
                         '---',
-                        `Total\t${fmtUsd(interestUsd)}`,
+                        `${t('assets.home.interestTotal')}\t${fmtUsd(interestUsd)}`,
                       ].join('\n')
-                    : `Borrow interest paid\t${fmtUsd(interestUsd)}`;
+                    : `${t('assets.home.interestPaid')}\t${fmtUsd(interestUsd)}`;
                 })()}
               >
-                after {fmtUsd(interestUsd)} borrow interest
+                {t('assets.home.afterInterest', { amount: fmtUsd(interestUsd) })}
               </span>
             )}
           </div>
@@ -278,19 +358,22 @@ export function AssetsHome() {
           <div className="flex flex-col gap-2">
             <div
               className="tip-label w-fit text-[14px] font-normal leading-[16.94px] text-ink-300"
-              title="PnL so far over capital × time, annualized. Approximate: capital is today's requirement."
+              title={t('assets.home.aprTitle')}
             >
-              Realized APR ≈
+              {t('assets.home.apr')}
             </div>
             <div className="num text-[24px] font-bold leading-[29.05px]">
-              {blendedApr !== null ? <SignedNumber value={blendedApr} format={fmtPct} plus={false} /> : '—'}
+              {blendedApr !== null ? <SignedNumber value={blendedApr} format={fmtPct} /> : '—'}
             </div>
           </div>
           <div className="flex flex-col gap-2 border-l border-ink-700 pl-9">
-            <div className="text-[14px] font-normal leading-[16.94px] text-ink-300">Capital at work</div>
+            <div className="text-[14px] font-normal leading-[16.94px] text-ink-300">{t('assets.home.capital')}</div>
             <div className="num text-[24px] font-semibold leading-[29.05px] text-ink-50">{fmtUsd(totalCapital)}</div>
           </div>
         </div>
+        </>
+        )}
+
       </div>
       )}
 
@@ -298,15 +381,15 @@ export function AssetsHome() {
 
       {derived.length === 0 ? (
         <EmptyState
-          icon="◦"
-          title="No positions or history found for this address"
-          hint="Open a position (or move the start date back) and the assets will appear here."
+          title={t('assets.home.emptyTitle')}
+          hint={t('assets.home.emptyHint')}
         />
       ) : (
+        <PortfolioBorosLegs.Provider value={borosLegs}>
         <div className="flex flex-col gap-8">
           {shown.length === 0 && (
             <p className="rounded-md border border-dashed border-ink-700 px-3 py-3 text-center text-sm text-ink-500">
-              No active pairs — {inactive.length} inactive hidden.
+              {t('assets.home.allInactive', { n: inactive.length })}
             </p>
           )}
           {shown.map(({ group, derived: d, sinceSec, storedSinceSec, backfilling, windowPending }) => (
@@ -320,37 +403,20 @@ export function AssetsHome() {
               defaultSinceSec={data.defaultSinceSec}
               backfilling={backfilling}
               supportedCoins={data.supportedCoins}
-              onChangeSince={(sec) => {
-                update((prev) => {
-                  const sinceByAsset = { ...prev.sinceByAsset };
-                  if (sec !== undefined && sec >= 0) sinceByAsset[group.base] = sec;
-                  else delete sinceByAsset[group.base];
-                  return { ...prev, sinceByAsset };
-                });
-              }}
-              liquidation={gateHidden ? null : lineFor(group.base)}
-              gateHidden={gateHidden}
+              onChangeSince={(sec) =>
+                save({ sinceByAsset: { [group.base]: sec !== undefined && sec >= 0 ? sec : null } })
+              }
+              liquidation={lineFor(group.base)}
               exclusions={prefs.exclusions}
-              onExclude={(key, value) => {
-                update((prev) => {
-                  const exclusions = { ...prev.exclusions };
-                  if (value === undefined) delete exclusions[key];
-                  else exclusions[key] = value;
-                  return { ...prev, exclusions };
-                });
-              }}
+              onExclude={(key, value) => save({ exclusions: { [key]: value ?? null } })}
               legSince={prefs.legSince}
-              onLegSince={(key, sec) => {
-                update((prev) => {
-                  const next = { ...prev.legSince };
-                  if (sec === undefined || !(sec > 0)) delete next[key];
-                  else next[key] = sec;
-                  return { ...prev, legSince: next };
-                });
-              }}
+              onLegSince={(key, sec) =>
+                save({ legSince: { [key]: sec !== undefined && sec > 0 ? sec : null } })
+              }
             />
           ))}
         </div>
+        </PortfolioBorosLegs.Provider>
       )}
     </section>
   );

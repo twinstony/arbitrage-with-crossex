@@ -74,8 +74,9 @@ const simLeg = (over: Record<string, unknown> = {}) => ({
 });
 
 const simulation = () => ({
-  legA: simLeg(),
-  legB: simLeg({
+  legs: [
+    simLeg(),
+    simLeg({
     marketId: BN,
     marketName: 'Binance ETHUSDT 31 Aug 2026',
     venue: 'Binance',
@@ -93,7 +94,8 @@ const simulation = () => ({
       orderSide: 'long',
     },
   }),
-  receiveLeg: 'A',
+  ],
+  receiveLeg: 0,
   estSpreadApr: 0.045,
   worstSpreadApr: 0.04,
   costToCrossSize: 8.2,
@@ -138,14 +140,13 @@ function handlers(opts: { onExecute?: (body: Record<string, unknown>) => void } 
       return HttpResponse.json(
         env({
           result: {
-            legA: { marketId: HL, direction: 'short', filledSize: 100_000, shortfallSize: 0, execApr: 0.09, feeSize: 4, failure: null },
-            legB: { marketId: BN, direction: 'long', filledSize: 100_000, shortfallSize: 0, execApr: 0.042, feeSize: 4, failure: null },
+            legs: [{ marketId: HL, direction: 'short', filledSize: 100_000, shortfallSize: 0, execApr: 0.09, feeSize: 4, failure: null }, { marketId: BN, direction: 'long', filledSize: 100_000, shortfallSize: 0, execApr: 0.042, feeSize: 4, failure: null }],
             hedgedSize: 100_000,
             unhedgedSize: 0,
             unhedgedLeg: null,
             realisedSpreadApr: 0.045,
             partial: false,
-            bothLegsSubmitted: true,
+            allLegsSubmitted: true,
           },
           estimate: simulation(),
           warnings: [],
@@ -157,11 +158,11 @@ function handlers(opts: { onExecute?: (body: Record<string, unknown>) => void } 
 
 async function fillTicket(user: ReturnType<typeof userEvent.setup>) {
   await waitFor(() =>
-    expect((screen.getByLabelText('Leg A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
+    expect((screen.getByLabelText('Market A') as HTMLSelectElement).options.length).toBeGreaterThan(1),
   );
-  await user.selectOptions(screen.getByLabelText('Leg A'), String(HL));
-  await user.selectOptions(screen.getByLabelText('Leg B'), String(BN));
-  await user.type(screen.getByLabelText(/^Size per leg/), '100000');
+  await user.selectOptions(screen.getByLabelText('Market A'), String(HL));
+  await user.selectOptions(screen.getByLabelText('Market B'), String(BN));
+  await user.type(screen.getByLabelText(/^Size per market/), '100000');
 }
 
 beforeEach(() => {
@@ -179,7 +180,7 @@ describe('BorosPairTicket — close-only market', () => {
     renderWithClient(<BorosPairTicket />);
     await fillTicket(user);
 
-    expect(screen.getByText('close only')).toBeInTheDocument();
+    expect(screen.getByText('Close only')).toBeInTheDocument();
   });
 
   it('open refused: Confirm is disabled and names the market', async () => {
@@ -240,7 +241,8 @@ describe('BorosPairTicket — target mode on the closeOnlyALong fixture body', (
           env({
             simulation: {
               ...simulation(),
-              legA: simLeg({
+              legs: [
+              simLeg({
                 marketId: marketA.marketId,
                 marketName: marketA.name,
                 venue: marketA.venue,
@@ -255,7 +257,7 @@ describe('BorosPairTicket — target mode on the closeOnlyALong fixture body', (
                   orderSide: 'long',
                 },
               }),
-              legB: simLeg({
+              simLeg({
                 marketId: marketB.marketId,
                 marketName: marketB.name,
                 venue: marketB.venue,
@@ -270,6 +272,7 @@ describe('BorosPairTicket — target mode on the closeOnlyALong fixture body', (
                   orderSide: 'short',
                 },
               }),
+              ],
             },
             gate: { blockers: [], warnings: [], requiresAcknowledgement: false, opposingLegs: [] },
             eligibility: { eligible: true, code: null, reason: null },

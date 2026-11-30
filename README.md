@@ -70,6 +70,8 @@ Everything lands in one folder: `%LOCALAPPDATA%\CrossEx-Boros`.
 > Do **not** run this from an Administrator prompt — it doesn't need one. If your
 > organisation restricts script execution, the one-liner above already runs the installer
 > in-process; the background task it registers is a normal per-user Scheduled Task.
+> If your company sets PowerShell policy by Group Policy or AppLocker, the background
+> service can be blocked. The install then stops with an error.
 
 </details>
 
@@ -88,15 +90,15 @@ Everything lands in one folder: `%LOCALAPPDATA%\CrossEx-Boros`.
   the app itself.
 
 You can read the install script for your platform — [install.sh](install.sh) (macOS,
-~250 lines of commented shell) or [install.ps1](install.ps1) (Windows, commented
+about 470 lines of commented shell) or [install.ps1](install.ps1) (Windows, commented
 PowerShell) — or
 better, [have an AI audit the whole repo for you](#verify-this-project-yourself-with-ai)
 before running anything.
 
 ### First run: connect your Gate.io account
 
-The app starts unconfigured and shows the live opportunities next to a setup guide asking
-for a Gate.io API key:
+The app starts unconfigured and shows a setup guide asking for a Gate.io API key. The
+Opportunities scan and the rest of the terminal open once setup is done:
 
 1. Enable the **CrossEx feature** on your account at
    [gate.com/crossex](https://www.gate.com/crossex) — the API-key permission below and
@@ -176,15 +178,28 @@ trade journal out from under a live process that is still placing orders.
   re-asserted every time the server starts.
 - **The app is not reachable from the network.** The server binds to `127.0.0.1`
   (this-machine-only) and additionally rejects any request whose Host/Origin isn't
-  localhost. Nobody on your Wi-Fi can see it.
+  localhost. Nobody on your Wi-Fi can see it. Running it on a remote machine? Open
+  it through an SSH tunnel (`ssh -N -L 16688:127.0.0.1:6688 you@host`), then
+  http://localhost:16688. Do not put it behind a proxy: anyone who can load the page
+  can trade.
 - **No telemetry, no analytics.** The app's only outbound requests are: `api.gateio.ws`
   (signed, your account and orders); `api-boros.pendle.finance`
-  (public market data, keyed only by an EVM address you choose to enter); the venues' public order-book endpoints
+  (public market data, keyed only by an EVM address you choose to enter; the Boros
+  orders your agent key signs; and the agent approval your wallet signs); the venues'
+  public order-book endpoints
   (`fapi.binance.com`, `api.bybit.com`, `www.okx.com`, `futures.kraken.com`,
-  `api.hyperliquid.xyz`, `api.gateio.ws`) — public data, nothing about you; and
-  `raw.githubusercontent.com` — a 6-hourly read of this repo's one-line `version.json`
-  to show "update available". Nothing is ever sent, and `UPDATE_CHECK=0` disables it.
-  The installer downloads only from `nodejs.org` and `github.com`.
+  `api.hyperliquid.xyz`, `mainnet.zklighter.elliot.ai`, `api.gateio.ws`) — public data,
+  nothing about you; and `raw.githubusercontent.com` plus `api.github.com` — a 6-hourly
+  read of this repo's one-line `version.json` and latest commit, to show "update
+  available". When you click Update, the app reads the latest commit again if it does
+  not have it, and downloads that commit's install script. Nothing is sent, and
+  `UPDATE_CHECK=0` disables the check. If you link Telegram
+  alerts, the app also sends your wallet address and the price levels to alert on to
+  `boros-bot-notification.pendle.finance`. Your browser itself calls only
+  `raw.githubusercontent.com` (the user guide) and `storage.googleapis.com` (token icons).
+  The installer downloads only from `nodejs.org` (Node.js), `github.com` and
+  `codeload.github.com` (the app), `raw.githubusercontent.com` (the install script), and
+  `registry.npmjs.org` and `registry.yarnpkg.com` (JavaScript packages).
 - **Other accounts on your computer can't drive it.** Binding to loopback stops the
   network; it does not stop another local process from simply calling the API. So every
   request that can read your account or trade must carry a random token, created on
@@ -349,7 +364,8 @@ tested with nvm Node v22 — `nvm use 22` first.
 
 Install-time env vars (all optional): `BOROS_REF` (install an exact commit, tag or
 branch — see *Install exactly what you audited*), `BOROS_TARBALL`/`BOROS_ZIP` (install
-from a local archive), `BOROS_PORT`, `BOROS_ROOT`, `BOROS_REPO`, `BOROS_BRANCH`.
+from a local archive), `BOROS_PORT`, `BOROS_ROOT`, `BOROS_REPO`, `BOROS_BRANCH`. A re-install,
+an update or an uninstall uses the port and folder of the existing install unless you set them again.
 
 Deployment-relevant env vars (all optional): `UPDATE_CHECK` (set `0` to disable the
 GitHub version check), `PORT` (default 6688), `ARB_DATA_DIR`
@@ -403,19 +419,6 @@ yarn test:web    # frontend component tests (jsdom + msw)
 yarn verify      # typecheck + all of the above ("check" is shadowed by a yarn builtin)
 ```
 
-**Live trade suite** (places REAL ~$20 orders on your REAL account; run only deliberately):
-
-```bash
-LIVE_TRADE_ACK="I understand real orders will be placed with real money" yarn test:live
-yarn live:cleanup   # standalone cleanup if a run dies (only touches attributable test orders)
-```
-
-Interlocks: the env flag + the literal ack sentence + a hard $100/order ceiling in code +
-a preflight that refuses to run if the test symbols carry ANY existing position/order +
-a cumulative run budget. Every order is tagged `lt<runId>_…` so cleanup is precise; a
-markdown run report (orders, fees actually paid, order-state strings observed) is written
-even on failure.
-
 ## Symbol format
 
 `{EXCHANGE}_{BUSINESS}_{BASE}_{QUOTE}` — perps are `business_type = FUTURE`, e.g.
@@ -427,7 +430,7 @@ curl -s "https://api.gateio.ws/api/v4/crossex/rule/symbols" | jq '.[] | select(.
 
 ## How it works / internals
 
-- `src/core/` — framework-free domain library shared by the server, the live suite, and tests:
+- `src/core/` — framework-free domain library shared by the server and tests:
   - `clients.ts` — `.env` → authenticated `ApiClient` + typed `CrossExApi`/`SpotApi`/`FuturesApi`
     (HMAC-SHA512 signing via the SDK); `makeClients(creds?)` supports credential hot-swap;
     `makeClientsIfConfigured()` lets the server boot with no keys (first-run setup).
