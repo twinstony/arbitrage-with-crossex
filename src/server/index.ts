@@ -5,6 +5,7 @@
  * shared-position page live in a separate repo (arbitrage-landing) and share no
  * code with this one. */
 import 'dotenv/config';
+import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,12 +29,19 @@ import { startSettlementCarry } from './notify/settlementCarry';
 import { scanOpportunities } from './routes/opportunities';
 import { InterestFile } from './interestLedger';
 import { JobFile, TransferFile } from './rebalanceJob';
+import { needsAwake, startKeepAwake } from './keepAwake';
+import { runStatuses } from './runLocks';
+import { sleepHaltSliced } from './rebalance/legSlices';
+import type { TwapRunDeps } from './rebalance/runCtx';
+import { migrateTwapOut, TwapStore } from './twap/twapJob';
+import { bootHaltTwap, sleepHaltTwap, SleepWatch, type TwapEngineDeps } from './twap/twapRunner';
 import { tokenizedIndexHtml } from './spa';
 import { restrictToOwner } from './secretFile';
 import { botBaseUrl, createBotClient } from './telegram/botClient';
 import { createTelegramLink } from './telegram/link';
 import { TelegramStatus } from './telegram/status';
 import { createRollProbe } from './telegram/rollProbe';
+import { currentRebateClient } from './borosRebate';
 import { createTelegramSync, readTriggerCoins } from './telegram/sync';
 import { assetViewBuilderFor } from './routes/assetView';
 import { configuredRoot, createPairPricer } from './routes/borosPair';
@@ -103,6 +111,21 @@ setClientTagContext({ version: readLocalVersion(repoRoot), active: Boolean(clien
 // The engine: SQLite ledger + reconcile loop.
 let engine: { store: Store; venue: VenuePort; clock: Clock; wake?: () => void } | undefined;
 let loopDeps: LoopDeps | undefined;
+const bootEngine = (store: Store) => ({
+  store,
+  engineWake: () => engine?.wake?.(),
+  createChild: () => Promise.reject(new Error('A slice cannot start while the server boots.')),
+  now: Date.now,
+  readFees: () => Promise.resolve({}),
+});
+const slicedBootDeps = (store: Store): TwapRunDeps => ({ ...bootEngine(store), jobs: rebalanceJobs });
+// One sleep watch for the boot's sleep halt and the TWAP loops: a halt that
+// forgets a TWAP's last pass forgets it for the loop that resumes it too.
+const twapWatch = new SleepWatch();
+const twapBootDeps = (store: Store): TwapEngineDeps => ({ ...bootEngine(store), jobs: twapJobs, watch: twapWatch });
+const rebalanceJobs = new JobFile(dataDir);
+const twapJobs = new TwapStore(dataDir);
+const keepAwake: { current: ReturnType<typeof startKeepAwake> | null } = { current: null };
 {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 
@@ -144,9 +167,31 @@ let loopDeps: LoopDeps | undefined;
     store,
     venue: gateVenue(getClients),
     clock: { now: () => Date.now() },
-    onFinish: () => telegramSync.requestSync('deal'),
+    onFinish: () => {
+      telegramSync.requestSync('deal');
+      keepAwake.current?.update();
+    },
+    onSleep: (gap) => {
+      const job = rebalanceJobs.read();
+      if (job) sleepHaltSliced(slicedBootDeps(store), job, gap);
+      for (const twap of twapJobs.live()) sleepHaltTwap(twapBootDeps(store), twap, gap);
+    },
   };
   engine = { store, venue: loopDeps.venue, clock: loopDeps.clock };
+
+  // A TWAP an older build saved as the rebalance job moves to twaps.json
+  // first; then every TWAP that was running stops its slice and halts.
+  migrateTwapOut(rebalanceJobs, twapJobs);
+  for (const twap of twapJobs.live()) void bootHaltTwap(twapBootDeps(store), twap);
+  keepAwake.current = startKeepAwake({
+    platform: process.platform,
+    pid: process.pid,
+    spawn,
+    isLive: () => needsAwake(store.listPairs({ activeOnly: true }), runStatuses({ rebalance: { jobs: rebalanceJobs }, twaps: { jobs: twapJobs } })),
+  });
+  const keepAwakeTimer = setInterval(() => keepAwake.current?.update(), 5000);
+  keepAwakeTimer.unref();
+  process.once('exit', () => keepAwake.current?.stop());
 }
 
 // Boros order placement. Absent config is the normal state (the panel still
@@ -207,6 +252,20 @@ const telegramSync = createTelegramSync({
     buildAssetView: (params) => assetViewBuilderFor(appDeps)(params),
     loadMarkets: (fresh) => (pairPricer ??= createPairPricer(appDeps)).loadMarkets(fresh),
     price: (body, fresh) => (pairPricer ??= createPairPricer(appDeps)).priceRequest(body, fresh),
+    loadRebate: async () => {
+      const client = currentRebateClient(appDeps);
+      if (!client) return null;
+      try {
+        const { value } = await cache.get(
+          `boros:rebate:${process.env.BOROS_ROOT_ADDRESS?.toLowerCase() ?? ''}`,
+          TTL.boros,
+          async () => (await client.status()).rebate,
+        );
+        return value;
+      } catch {
+        return null;
+      }
+    },
     now: Date.now,
   }),
   port,
@@ -243,10 +302,11 @@ const appDeps = {
   install: readInstallInfo(repoRoot),
   updateCheck: { current: readLocalVersion(repoRoot), disabled: process.env.UPDATE_CHECK === '0' },
   rebalance: {
-    jobs: new JobFile(dataDir),
+    jobs: rebalanceJobs,
     interest: new InterestFile(dataDir),
     onDone: () => telegramSync.requestSync('rebalance'),
   },
+  twaps: { jobs: twapJobs, watch: twapWatch, onDone: () => telegramSync.requestSync('rebalance') },
   transfer: { jobs: new TransferFile(dataDir), onDone: () => telegramSync.requestSync('transfer') },
   telegram: { link: telegramLink, sync: telegramSync, status: telegramStatus, bot: telegramBot, wallet: configuredRoot },
   getBorosOrders: () => borosOrdersRef.current,
