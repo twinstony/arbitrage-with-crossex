@@ -226,6 +226,29 @@ describe('数据与校准 PUT 接口', () => {
     expect(snapshots.length).toBe(1);
   });
 
+  it('assetView 读取失败 → HTTP 200 + 重开比较降级：oneOffCostUsd 为 null（不是 0）、不输出「当前无 Boros 腿」', async () => {
+    const readers = fakeReaders({
+      assetView: async () => {
+        throw new Error('Request failed with status code 429');
+      },
+    });
+    app = makeReviewApp(readers);
+    const { data } = await get(app); // get() 内部断言 200。
+    const reopen = data.reopen as Record<string, unknown>;
+    const degrade = reopen.degrade as string[];
+    // 降级写明资产视图不可用 + 原因；不得输出假事实「当前无 Boros 腿」。
+    expect(degrade.join()).toContain('资产视图读取失败');
+    expect(degrade.join()).toContain('429');
+    expect(degrade.join()).not.toContain('当前无 Boros 腿');
+    // 不以 0 伪装（验收 #9）：成本与名义本金为 null，UI 显示「—」。
+    expect(reopen.oneOffCostUsd).toBeNull();
+    expect(reopen.reopenNotionalUsd).toBeNull();
+    expect(reopen.recoveryDaysUsd).toBeNull();
+    // 页面其余部分不受影响：live 与快照落盘照常。
+    const live = data.live as { netUsd: number | null };
+    expect(live.netUsd).toBeCloseTo(21_067.51, 6);
+  });
+
   it('live 降级：账户读取失败时 netUsd 为 null 且降级原因可见（不以 0 伪装）', async () => {
     const readers = fakeReaders({ live: async () => fakeLive({ crossexUsd: null, netUsd: null, marginUsedUsd: null, degraded: ['CrossEx 账户读取失败'] }) });
     app = makeReviewApp(readers);

@@ -149,7 +149,14 @@ export function reviewRoutes(deps: AppDeps) {
       const comparison = (
         await deps.cache.get('review:reopen', REVIEW_HEAVY_TTL, async () => {
           // 重开比较需要的当前腿来自全期资产视图（perpOpen/borosOpen 都是当前持仓）。
-          const assetView = await readers.assetView(Math.floor(REVIEW_START_MS / 1000), false).catch(() => null);
+          // 读取失败必须与「真的没有持仓」区分（round-2 阻断项）：把失败原因传给
+          // buildReopenComparison，整个重开比较降级（成本/名义 → null，不落 0），
+          // 绝不输出「当前无 Boros 腿」的假事实；原因随缓存值一起存活（TTL 内同降级）。
+          const state: { error: string | null } = { error: null };
+          const assetView = await readers.assetView(Math.floor(REVIEW_START_MS / 1000), false).catch((err) => {
+            state.error = err instanceof Error ? err.message : String(err);
+            return null;
+          });
           const perpLegs = (assetView?.assets.flatMap((g) => g.perpOpen) ?? []).map((p) => ({
             symbol: p.symbol,
             venue: p.venue,
@@ -175,6 +182,7 @@ export function reviewRoutes(deps: AppDeps) {
             books,
             borosAddress: address && /^0x[0-9a-fA-F]{40}$/.test(address) ? address.toLowerCase() : null,
             realizedDailyNetUsd: daily.usd,
+            assetViewError: state.error,
             simulateBoros: simulateOverride ?? (async (addr, intent, legs) => {
               try {
                 const { simulation } = await pricer.priceRequest({ address: addr, intent, legs }, false);
@@ -191,6 +199,10 @@ export function reviewRoutes(deps: AppDeps) {
       // 的即时 debt 与 daily 重算 —— 缓存窗口（5 分钟）内 borrowUsd、利率、净值
       // 变化时，「债务影响」与「重开比较」两处仍取同一来源。
       const reopen = { ...comparison, ...reopenDebtOutcome(debt, daily.usd, comparison.oneOffCostUsd) };
+      // basis 同步同源覆盖（round-2 非阻断备注）：daily 在本次请求里用新鲜
+      // months/cumulative 重算，缓存命中时 comparison.dailyNetBasis 可能滞后，
+      // 与 dailyNetAfterUsd 的重算一起取本次请求的值。
+      reopen.dailyNetBasis = daily.basis;
 
       return reply.ok({
         startMs: REVIEW_START_MS,

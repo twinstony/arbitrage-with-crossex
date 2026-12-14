@@ -79,6 +79,7 @@ describe('reopen 债务侧口径（验收 #8）', () => {
       simulateBoros: simulateBoros as never,
       borosAddress: '0x1111111111111111111111111111111111111111',
       realizedDailyNetUsd: 10,
+      assetViewError: null,
     });
     // 债息节省 30 天 = 36,500 × 0.1 × 30/365 = 300 → 每日 10。
     expect(out.interestSavings.find((s) => s.days === 30)!.usd).toBeCloseTo(300, 9);
@@ -99,8 +100,32 @@ describe('reopen 债务侧口径（验收 #8）', () => {
       simulateBoros: async () => null,
       borosAddress: null,
       realizedDailyNetUsd: null,
+      assetViewError: null,
     });
     expect(out.dailyNetAfterUsd).toBeNull();
+    expect(out.recoveryDaysUsd).toBeNull();
+  });
+
+  it('资产视图读取失败：整体降级，成本/名义为 null（不落 0），degrade 写明原因而非「当前无 Boros 腿」', async () => {
+    const out = await buildReopenComparison({} as never, readers, {
+      live,
+      perpLegs: [],
+      borosLegs: [],
+      books: new Map(),
+      simulateBoros: async () => null,
+      borosAddress: '0x1111111111111111111111111111111111111111',
+      realizedDailyNetUsd: 10,
+      assetViewError: 'Gate API error (HTTP 401) [INVALID_KEY]',
+    });
+    // 假事实不可出现：账户实际有持仓，只是这次读失败。
+    expect(out.degrade.join()).toContain('资产视图读取失败');
+    expect(out.degrade.join()).toContain('INVALID_KEY');
+    expect(out.degrade.join()).not.toContain('当前无 Boros 腿');
+    // 不以 0 伪装（验收 #9 / round-2 阻断项）：成本与名义本金均为 null。
+    expect(out.oneOffCostUsd).toBeNull();
+    expect(out.reopenNotionalUsd).toBeNull();
+    expect(out.legs).toHaveLength(0);
+    // recoveryDays 随成本 null 拒绝输出。
     expect(out.recoveryDaysUsd).toBeNull();
   });
 

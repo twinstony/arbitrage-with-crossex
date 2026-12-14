@@ -12,6 +12,9 @@
  *   Boros 用 pair 模拟器），绝不硬编码费率或滑点；任何一项取不到 → 该项为
  *   null 并列出阻断原因，不伪造精确数。
  * - 回本天数 = 一次性成本 / 重开后每日预计净收益；分母非正 → null（验收 #8）。
+ * - 资产视图读取失败 ≠ 没有持仓（round-2 阻断项）：`assetViewError` 非 null 时
+ *   整个重开比较降级 —— 一次性成本/名义本金为 null（不落 0），degrade 写明
+ *   原因，绝不输出「当前无 Boros 腿」这类假事实。
  */
 import type { AppDeps } from '../app';
 import { resolveVenueFeeRates } from '../../core/estimate/fees';
@@ -88,6 +91,8 @@ export interface ReopenInputs {
   borosAddress: string | null;
   /** 已实现日均净收益（USD/天）：净赚 ÷ 期间天数（route 的 estimateDailyNetUsd）。 */
   realizedDailyNetUsd: number | null;
+  /** 资产视图读取失败原因；非 null = 重开比较整体降级（成本/名义 → null，不落 0）。 */
+  assetViewError: string | null;
 }
 
 const DEFAULT_SLIPPAGE_APR = 0.02;
@@ -152,6 +157,24 @@ function perpLegCost(leg: PerpLegLike, book: NormalizedBook | null, takerRate: n
 
 export async function buildReopenComparison(deps: AppDeps, readers: ReviewReaders, inputs: ReopenInputs): Promise<ReviewReopenComparison> {
   const { live, perpLegs, borosLegs, books } = inputs;
+
+  // 资产视图读取失败：与「真的没有持仓」严格区分 —— 全降级，不出任何数字。
+  if (inputs.assetViewError !== null) {
+    const reason = `资产视图读取失败，重开比较降级：${inputs.assetViewError}`;
+    return {
+      atMs: Date.now(),
+      legs: [],
+      oneOffCostUsd: null,
+      oneOffDegrade: [reason],
+      ...reopenDebtOutcome(debtInfluenceOf(live), inputs.realizedDailyNetUsd, null),
+      reopenSpreadApr: null,
+      reopenCollateral: null,
+      reopenNotionalUsd: null,
+      blocked: [],
+      degrade: [reason],
+    };
+  }
+
   const degrade: string[] = [...live.degraded.filter((d) => d.includes('Boros'))];
   const blocked: string[] = [];
   const legs: ReviewLegCost[] = [];
