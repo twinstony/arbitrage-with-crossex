@@ -70,6 +70,8 @@ const view = (notionalUsd: number): AssetViewResponse => ({
   supportedCoins: ['ETH', 'SOL'],
   earliestSec: JUNE,
   coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
+  perpAvailable: true,
+  perpClosedAvailable: true,
   interest: { paidUsd: 12, byCoin: { USDT: 12 }, coversFromSec: JUNE, available: true },
   warnings: [],
 });

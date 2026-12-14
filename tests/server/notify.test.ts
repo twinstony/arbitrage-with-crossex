@@ -508,6 +508,8 @@ function makeAssetView(groups: AssetGroup[], over: Partial<AssetViewResponse> = 
     supportedCoins: [],
     earliestSec: NOW_SEC - 180 * DAY_SEC,
     coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
+    perpAvailable: true,
+    perpClosedAvailable: true,
     interest: { paidUsd: 0, byCoin: {}, coversFromSec: 0, available: true },
     warnings: [],
     ...over,

@@ -73,6 +73,8 @@ function viewOf(sizeToken: number): AssetViewResponse {
     supportedCoins: ['ETH'],
     earliestSec: JUNE,
     coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
+  perpAvailable: true,
+  perpClosedAvailable: true,
     warnings: [],
   };
 }

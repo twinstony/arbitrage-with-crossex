@@ -171,6 +171,20 @@ export function reviewRoutes(deps: AppDeps) {
             collateral: b.collateral,
             notionalUsd: b.notionalUsd,
           }));
+          // 资产视图内部降级（round-3 阻断项）：部分视图不抛错、只带
+          // perpAvailable=false + warnings 返回 —— positions 读取失败时 perp 腿
+          // 静默消失、剩余 Boros-only 成本是假精确值。把结构化缺口与视图
+          // warnings 一起透传给 buildReopenComparison（原因进 degrade、成本置
+          // null），绝不静默丢弃。
+          const assetViewDegrade: string[] = [];
+          if (assetView) {
+            if (!assetView.perpAvailable) {
+              assetViewDegrade.push('资产视图缺 perp 持仓（Gate 持仓读取失败或未配置 Gate），重开比较仅含已读到的腿');
+            }
+            if (!assetView.interest.available) assetViewDegrade.push('资产视图债息读取不可用，相关合计缺债息');
+            if (!assetView.convertLoss.available) assetViewDegrade.push('资产视图换汇损失读取不可用，相关合计缺换汇损失');
+            assetViewDegrade.push(...assetView.warnings);
+          }
           const symbols = [...new Set(perpLegs.map((p) => p.symbol))];
           const books = new Map<string, Awaited<ReturnType<typeof checkBookOf>>>();
           for (const symbol of symbols) books.set(symbol, await checkBookOf(deps, symbol));
@@ -183,6 +197,8 @@ export function reviewRoutes(deps: AppDeps) {
             borosAddress: address && /^0x[0-9a-fA-F]{40}$/.test(address) ? address.toLowerCase() : null,
             realizedDailyNetUsd: daily.usd,
             assetViewError: state.error,
+            perpLegsAvailable: assetView ? assetView.perpAvailable : false,
+            assetViewDegrade,
             simulateBoros: simulateOverride ?? (async (addr, intent, legs) => {
               try {
                 const { simulation } = await pricer.priceRequest({ address: addr, intent, legs }, false);

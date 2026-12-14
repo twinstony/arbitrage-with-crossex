@@ -784,6 +784,8 @@ describe('Exclude through the saved prefs', () => {
     supportedCoins: ['ETH'],
     earliestSec: NOW - 864_000,
     coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
+  perpAvailable: true,
+  perpClosedAvailable: true,
     warnings: [],
   });
 

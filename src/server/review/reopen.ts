@@ -15,6 +15,10 @@
  * - 资产视图读取失败 ≠ 没有持仓（round-2 阻断项）：`assetViewError` 非 null 时
  *   整个重开比较降级 —— 一次性成本/名义本金为 null（不落 0），degrade 写明
  *   原因，绝不输出「当前无 Boros 腿」这类假事实。
+ * - 资产视图**内部降级** ≠ 数据齐全（round-3 阻断项）：部分视图不抛错、只带
+ *   `perpAvailable=false` + `warnings` 返回。perp 腿缺失时剩余 Boros-only 的
+ *   一次性成本是「数据越少数字越精确」的假精确值（实测低估约 4.6×）→ 置 null
+ *   并写明原因；视图的数据缺口 warnings 原文透传进 degrade，不静默丢弃。
  */
 import type { AppDeps } from '../app';
 import { resolveVenueFeeRates } from '../../core/estimate/fees';
@@ -93,6 +97,12 @@ export interface ReopenInputs {
   realizedDailyNetUsd: number | null;
   /** 资产视图读取失败原因；非 null = 重开比较整体降级（成本/名义 → null，不落 0）。 */
   assetViewError: string | null;
+  /** perp 持仓是否完整可得（assetView.perpAvailable）。false = 视图缺 perp 腿
+   * （Gate 持仓读取失败/未配置）→ 一次性成本置 null，不输出 Boros-only 假精确值。 */
+  perpLegsAvailable: boolean;
+  /** 资产视图内部降级的数据缺口（视图的 warnings 原文 + 汇总原因），透传进
+   * degrade 供 UI 展示 —— 绝不静默丢弃（round-3 阻断项）。 */
+  assetViewDegrade: string[];
 }
 
 const DEFAULT_SLIPPAGE_APR = 0.02;
@@ -181,6 +191,12 @@ export async function buildReopenComparison(deps: AppDeps, readers: ReviewReader
   let reopenSpreadApr: number | null = null;
   let reopenCollateral: string | null = null;
 
+  // 资产视图内部降级：perp 腿缺失（Gate 持仓读取失败/未配置）时，剩余腿的
+  // 合计是假精确值 → 一次性成本置 null；缺口原因进 degrade，不静默。
+  const perpDegrade = inputs.perpLegsAvailable
+    ? []
+    : ['资产视图缺 perp 持仓（Gate 持仓读取失败或未配置 Gate），重开比较仅含已读到的腿，一次性成本不计'];
+
   const feeRows = await readers.feeRows(false).catch(() => []);
   const takerOf = (symbol: string): number | null => {
     const { exchange } = parseSymbol(symbol);
@@ -244,7 +260,9 @@ export async function buildReopenComparison(deps: AppDeps, readers: ReviewReader
   // 单独精确报价 —— 只在 gas 余额不足时列为阻断，不伪造 Gas 数。
   const oneOffDegrade = [...new Set(legs.flatMap((l) => l.degrade))];
   const costs = legs.flatMap((l) => [l.feeUsd, l.slippageUsd]);
-  const oneOffCostUsd = costs.every((c) => c !== null) ? (costs as number[]).reduce((s, c) => s + c, 0) : null;
+  const oneOffCostUsd = !inputs.perpLegsAvailable || !costs.every((c) => c !== null)
+    ? null
+    : (costs as number[]).reduce((s, c) => s + c, 0);
 
   return {
     atMs: Date.now(),
@@ -258,7 +276,7 @@ export async function buildReopenComparison(deps: AppDeps, readers: ReviewReader
     reopenCollateral,
     reopenNotionalUsd: borosLegs.reduce((s, l) => s + l.notionalUsd, 0),
     blocked,
-    degrade: [...degrade, ...oneOffDegrade].filter((d, i, a) => a.indexOf(d) === i),
+    degrade: [...degrade, ...oneOffDegrade, ...perpDegrade, ...inputs.assetViewDegrade].filter((d, i, a) => a.indexOf(d) === i),
   };
 }
 

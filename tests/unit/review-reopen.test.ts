@@ -80,6 +80,8 @@ describe('reopen 债务侧口径（验收 #8）', () => {
       borosAddress: '0x1111111111111111111111111111111111111111',
       realizedDailyNetUsd: 10,
       assetViewError: null,
+      perpLegsAvailable: true,
+      assetViewDegrade: [],
     });
     // 债息节省 30 天 = 36,500 × 0.1 × 30/365 = 300 → 每日 10。
     expect(out.interestSavings.find((s) => s.days === 30)!.usd).toBeCloseTo(300, 9);
@@ -101,6 +103,8 @@ describe('reopen 债务侧口径（验收 #8）', () => {
       borosAddress: null,
       realizedDailyNetUsd: null,
       assetViewError: null,
+      perpLegsAvailable: true,
+      assetViewDegrade: [],
     });
     expect(out.dailyNetAfterUsd).toBeNull();
     expect(out.recoveryDaysUsd).toBeNull();
@@ -116,6 +120,8 @@ describe('reopen 债务侧口径（验收 #8）', () => {
       borosAddress: '0x1111111111111111111111111111111111111111',
       realizedDailyNetUsd: 10,
       assetViewError: 'Gate API error (HTTP 401) [INVALID_KEY]',
+      perpLegsAvailable: true,
+      assetViewDegrade: [],
     });
     // 假事实不可出现：账户实际有持仓，只是这次读失败。
     expect(out.degrade.join()).toContain('资产视图读取失败');
@@ -127,6 +133,31 @@ describe('reopen 债务侧口径（验收 #8）', () => {
     expect(out.legs).toHaveLength(0);
     // recoveryDays 随成本 null 拒绝输出。
     expect(out.recoveryDaysUsd).toBeNull();
+  });
+
+  it('资产视图内部降级（不抛错）：perp 腿缺失 → 成本置 null 不出 Boros-only 假精确值，warnings 透传进 degrade', async () => {
+    const out = await buildReopenComparison({} as never, readers, {
+      live,
+      perpLegs: [], // Gate 持仓读取失败 → perp 腿缺失（不是「没有持仓」）。
+      borosLegs: [borosLeg],
+      books: new Map(),
+      simulateBoros: simulateBoros as never,
+      borosAddress: '0x1111111111111111111111111111111111111111',
+      realizedDailyNetUsd: 10,
+      assetViewError: null,
+      perpLegsAvailable: false,
+      assetViewDegrade: [
+        "Couldn't load Gate positions right now (auth) — showing the Boros side only.",
+        'Borrow interest unavailable — the total PnL omits it (auth).',
+      ],
+    });
+    // Boros 腿与模拟器都可用 —— 若缺口被丢弃，这里会是 1.4 的假精确值。
+    expect(out.oneOffCostUsd).toBeNull();
+    expect(out.recoveryDaysUsd).toBeNull();
+    // degrade 写明 perp 缺失原因，且视图 warnings 原文透出（不静默丢弃）。
+    expect(out.degrade.join()).toContain('资产视图缺 perp 持仓');
+    expect(out.degrade.join()).toContain("Couldn't load Gate positions");
+    expect(out.degrade.join()).toContain('Borrow interest unavailable');
   });
 
   it('reopenDebtOutcome 纯函数：同一 debt/daily 输入可被 route 用于缓存命中后的同源覆盖', () => {

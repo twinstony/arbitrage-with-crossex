@@ -42,6 +42,8 @@ const emptyAssetView = (): AssetViewOut => ({
   coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
   interest: { paidUsd: 0, byCoin: {}, coversFromSec: 0, available: true },
   convertLoss: { lossUsd: 0, count: 0, coversFromSec: 0, available: true },
+  perpAvailable: true,
+  perpClosedAvailable: true,
   warnings: [],
 });
 
@@ -247,6 +249,121 @@ describe('数据与校准 PUT 接口', () => {
     // 页面其余部分不受影响：live 与快照落盘照常。
     const live = data.live as { netUsd: number | null };
     expect(live.netUsd).toBeCloseTo(21_067.51, 6);
+  });
+
+  it('assetView 内部降级（部分视图不抛错）：perp 腿缺失 → 200 + degrade 原因 + oneOffCostUsd 为 null（不是 Boros-only 假精确值）+ attribution perp 窗口不静默为 0', async () => {
+    // 镜像 Deployer 实测 B 的静默形态：账户（live）完全健康，仅 positions/
+    // 平仓历史/债息/换汇读取失败 —— 视图不抛错，只带 warnings 返回。
+    const partialView = () => ({
+      ...emptyAssetView(),
+      perpAvailable: false,
+      perpClosedAvailable: false,
+      interest: { paidUsd: 0, byCoin: {}, coversFromSec: 0, available: false },
+      convertLoss: { lossUsd: 0, count: 0, coversFromSec: 0, available: false },
+      warnings: [
+        "Couldn't load Gate positions right now (auth) — showing the Boros side only.",
+        'Borrow interest unavailable — the total PnL omits it (auth).',
+        'Convert loss unavailable — the total PnL omits it (auth).',
+      ],
+      assets: [
+        {
+          base: 'BTC',
+          supported: true,
+          priceUsd: 50_000,
+          earliestSec: null,
+          perpOpen: [],
+          perpClosed: [],
+          borosOpen: [
+            {
+              marketId: 1,
+              venue: 'HYPERLIQUID',
+              spreadVenues: null,
+              maturity: Date.now() / 1000 + 86_400_000 / 1000,
+              collateral: 'USDT',
+              side: 'SHORT',
+              sizeToken: 100,
+              notionalUsd: 5_000,
+              entryApr: 0.04,
+              markApr: 0.039,
+              floatingApr: 0.0,
+              liquidationApr: null,
+              suggestedLiquidationApr: null,
+              toSuggestedUsd: null,
+              toSuggestedToken: null,
+              marginMode: 'cross',
+              settleUsd: 0,
+              mtmUsd: 5,
+              imUsd: 60,
+              settleFeeApr: 0.0001,
+            },
+          ],
+          borosHistory: [],
+        },
+      ],
+      borosMargin: [],
+    });
+    // 模拟器给出 Boros-only 的精确成本 1.4（= 2×(0.5+0.2)）—— 若缺口被丢弃，
+    // oneOffCostUsd 会输出这个「数据越少数字越精确」的假值。
+    const simulateBoros = async () => ({
+      legs: [
+        {
+          marketId: 1,
+          marketName: 'm1',
+          venue: 'HYPERLIQUID',
+          base: 'BTC',
+          direction: 'short' as const,
+          execApr: 0.05,
+          worstApr: 0.06,
+          estFillSize: 100,
+          shortfallSize: 0,
+          bookStatus: 'OK' as const,
+          marginRequired: 10,
+          slippageApr: 0.01,
+          sizing: { targetSize: 100, deltaSize: -100, limitSize: 100 },
+          takerFeeCost: 0.5,
+          fillVsMarkCost: 0.2,
+        },
+      ],
+      receiveLeg: null,
+      estSpreadApr: 0.031,
+      worstSpreadApr: 0.028,
+      costToCrossSize: 0.7,
+      feeDragApr: 0.001,
+      marginRequiredTotal: 10,
+      hedgedSize: 100,
+      unhedgedSize: 0,
+      collateral: 'USDT',
+      collateralPriceUsd: 1,
+      marginMode: 'cross' as const,
+      bands: {},
+    });
+    const readers = fakeReaders({ assetView: async () => partialView() as never });
+    app = makeReviewApp(readers, { simulateBoros: simulateBoros as never });
+    const prevAddr = process.env.BOROS_ROOT_ADDRESS;
+    process.env.BOROS_ROOT_ADDRESS = '0x1111111111111111111111111111111111111111';
+    try {
+      const { data } = await get(app); // get() 内部断言 200。
+      const reopen = data.reopen as Record<string, unknown>;
+      const degrade = reopen.degrade as string[];
+      // 重开比较写明缺口：perp 腿缺失 + 视图 warnings 原文透出（不静默丢弃）。
+      expect(degrade.join()).toContain('资产视图缺 perp 持仓');
+      expect(degrade.join()).toContain("Couldn't load Gate positions");
+      expect(degrade.join()).toContain('Borrow interest unavailable');
+      // Boros 腿在、模拟器可用 —— 若缺口被丢弃，这里会是 1.4 的假精确值。
+      expect(reopen.oneOffCostUsd).toBeNull();
+      expect(reopen.recoveryDaysUsd).toBeNull();
+      // 归因块：perp 窗口不静默为 0，置 null 并写明原因。
+      const attribution = data.attribution as Record<string, Record<string, unknown>>;
+      const full = attribution.full as Record<string, unknown>;
+      expect(full.perp).toBeNull();
+      expect((full.degrade as string[]).join()).toContain('perp 窗口归因不可用');
+      // 页面其余部分不受影响：live 与快照落盘照常。
+      const live = data.live as { netUsd: number | null };
+      expect(live.netUsd).toBeCloseTo(21_067.51, 6);
+    } finally {
+      if (prevAddr === undefined) delete process.env.BOROS_ROOT_ADDRESS;
+      else process.env.BOROS_ROOT_ADDRESS = prevAddr;
+    }
   });
 
   it('live 降级：账户读取失败时 netUsd 为 null 且降级原因可见（不以 0 伪装）', async () => {

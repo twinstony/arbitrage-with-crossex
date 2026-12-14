@@ -67,6 +67,8 @@ const view = (borosMargin?: AssetBorosMargin[]): AssetViewResponse => ({
   supportedCoins: ['ETH'],
   earliestSec: JUNE,
   coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
+  perpAvailable: true,
+  perpClosedAvailable: true,
   interest: { paidUsd: 0, byCoin: {}, coversFromSec: JUNE, available: true },
   warnings: [],
 });

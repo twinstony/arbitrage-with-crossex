@@ -134,13 +134,20 @@ export async function buildAttribution(readers: ReviewReaders, deps: AppDeps, fr
         { settleUsd: 0, settleFeeUsd: 0, rebateUsd: 0, tradePnlUsd: 0, tradeFeeUsd: 0 },
       );
     boros = sumHistory(view.assets);
-    const closed = view.assets.flatMap((g) => g.perpClosed);
-    perp = {
-      closedPnlUsd: closed.reduce((s, c) => s + c.closedPnlUsd, 0),
-      closedFundingUsd: closed.reduce((s, c) => s + c.fundingUsd, 0),
-      closedFeesUsd: closed.reduce((s, c) => s + c.feesUsd, 0),
-      closedCount: closed.reduce((s, c) => s + c.count, 0),
-    };
+    // perp 窗口与持仓读取强相关（round-3 阻断项）：positions 或平仓历史读取
+    // 失败时，perpClosed 为空是「数据缺失」而非「窗口内没有平仓」—— 置 null
+    // 并写明原因，绝不静默为 0（零会伪装成「无平仓」）。
+    if (!view.perpAvailable || !view.perpClosedAvailable) {
+      degrade.push('Gate 持仓/平仓历史读取失败，perp 窗口归因不可用（原因见资产视图 warnings）');
+    } else {
+      const closed = view.assets.flatMap((g) => g.perpClosed);
+      perp = {
+        closedPnlUsd: closed.reduce((s, c) => s + c.closedPnlUsd, 0),
+        closedFundingUsd: closed.reduce((s, c) => s + c.fundingUsd, 0),
+        closedFeesUsd: closed.reduce((s, c) => s + c.feesUsd, 0),
+        closedCount: closed.reduce((s, c) => s + c.count, 0),
+      };
+    }
   } catch (err) {
     degrade.push(`Boros/perp 窗口归因不可用：${(err as Error).message}`);
   }

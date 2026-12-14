@@ -2229,6 +2229,14 @@ export interface AssetViewResponse {
     coversFromSec: number;
     available: boolean;
   };
+  /** Mirror of src/server/routes/assetView.ts: false when the open-positions
+   * read failed — perp legs are ABSENT from the view (Boros side only),
+   * not zero. */
+  perpAvailable: boolean;
+  /** False when the closed-positions history read failed (or the open
+   * positions read failed) — perpClosed windows are empty because data is
+   * missing, not because nothing closed. */
+  perpClosedAvailable: boolean;
   warnings: string[];
 }
 
