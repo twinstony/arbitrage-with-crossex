@@ -95,6 +95,7 @@ const fixture = (): ReviewResponse => ({
     last7: { items: [{ coin: 'USDT', usd: -0.7, raw: -0.7 }], usdTotal: -0.7 },
     last30: { items: [{ coin: 'USDT', usd: -3.3, raw: -3.3 }], usdTotal: -3.3 },
     sinceStart: { items: [{ coin: 'USDT', usd: -40.2, raw: -40.2 }], usdTotal: -40.2 },
+    degraded: [],
   },
   debt: {
     rows: [{ coin: 'USDT', venue: 'GATE', borrowUsd: 3_500, ratePerYear: 0.115, interestPerDayUsd: 1.1 }],

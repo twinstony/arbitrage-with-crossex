@@ -43,7 +43,7 @@ export interface ReviewReopenComparison {
   interestSavings: { days: 30 | 90 | 365; usd: number | null }[];
   /** 全部还债后每月利息 ≈ Σ(interestPerDayUsd) × 30（未还债前，供对比）。 */
   currentInterestPerDayUsd: number;
-  /** 重开后每日预计净收益：近 30 天已实现日均 + 债息节省/日。null = 缺输入。 */
+  /** 重开后每日预计净收益：已实现日均 + 债息节省/日。null = 缺输入。 */
   dailyNetAfterUsd: number | null;
   /** 一次性成本收回天数；分母非正 → null（不伪造）。 */
   recoveryDaysUsd: number | null;
@@ -86,8 +86,8 @@ export interface ReopenInputs {
   /** Pair 模拟器（intent 'close'/'open'）；null = Boros 写客户端未配置时仍可模拟报价。 */
   simulateBoros(address: string, intent: 'close' | 'open', legs: Array<{ marketId: number; direction: 'long' | 'short'; size: number; slippageApr: number }>): Promise<BorosPairSimulation | null>;
   borosAddress: string | null;
-  /** 重开维持的规模 = 当前（issue：维持用户当前策略规模与风险约束）。 */
-  recent30dNetUsd: number | null;
+  /** 已实现日均净收益（USD/天）：净赚 ÷ 期间天数（route 的 estimateDailyNetUsd）。 */
+  realizedDailyNetUsd: number | null;
 }
 
 const DEFAULT_SLIPPAGE_APR = 0.02;
@@ -108,6 +108,28 @@ export function debtInfluenceOf(live: ReviewLiveSnapshot): {
   });
   const degrade = live.debts.some((d) => d.ratePerYear === null) ? ['部分币种的当前借款利率不可得，债息节省显示"不可计算"'] : [];
   return { rows: live.debts, totalBorrowUsd, interestPerDayUsd, savings, degrade };
+}
+
+/**
+ * 债务侧的重开输出（纯函数，无副作用）：债息节省三档、当前每日债息、
+ * 重开后每日预计净收益 = 已实现日均 + 债息节省/日、回本天数。
+ * route 在缓存命中后用它以本次请求的即时 debt/daily 覆盖，保证「债务影响」
+ * 与「重开比较」两处同源。
+ */
+export function reopenDebtOutcome(
+  debt: ReturnType<typeof debtInfluenceOf>,
+  realizedDailyNetUsd: number | null,
+  oneOffCostUsd: number | null,
+): Pick<ReviewReopenComparison, 'interestSavings' | 'currentInterestPerDayUsd' | 'dailyNetAfterUsd' | 'recoveryDaysUsd'> {
+  const savings30 = debt.savings.find((s) => s.days === 30)!;
+  const savingsPerDay = savings30.usd !== null ? savings30.usd / 30 : null;
+  const dailyNetAfterUsd = realizedDailyNetUsd !== null && savingsPerDay !== null ? realizedDailyNetUsd + savingsPerDay : null;
+  return {
+    interestSavings: debt.savings,
+    currentInterestPerDayUsd: debt.interestPerDayUsd,
+    dailyNetAfterUsd,
+    recoveryDaysUsd: recoveryDays(oneOffCostUsd, dailyNetAfterUsd),
+  };
 }
 
 /** perp 平仓/重开一腿的费与滑点（真实深度簿 VWAP，方向：平仓 = 反向市价）。 */
@@ -200,20 +222,13 @@ export async function buildReopenComparison(deps: AppDeps, readers: ReviewReader
   const oneOffDegrade = [...new Set(legs.flatMap((l) => l.degrade))];
   const costs = legs.flatMap((l) => [l.feeUsd, l.slippageUsd]);
   const oneOffCostUsd = costs.every((c) => c !== null) ? (costs as number[]).reduce((s, c) => s + c, 0) : null;
-  const debt = debtInfluenceOf(live);
-  const savingsPerDay = debt.savings.find((s) => s.days === 30)!.usd !== null ? (debt.savings.find((s) => s.days === 30)!.usd as number) / 30 : null;
-  // 重开后每日预计净收益 = 近 30 天已实现日均 + 债息节省/日；任一缺失 → null。
-  const dailyNetAfterUsd = inputs.recent30dNetUsd !== null && savingsPerDay !== null ? inputs.recent30dNetUsd / 30 + savingsPerDay : null;
 
   return {
     atMs: Date.now(),
     legs,
     oneOffCostUsd,
     oneOffDegrade,
-    interestSavings: debt.savings,
-    currentInterestPerDayUsd: debt.interestPerDayUsd,
-    dailyNetAfterUsd,
-    recoveryDaysUsd: recoveryDays(oneOffCostUsd, dailyNetAfterUsd),
+    ...reopenDebtOutcome(debtInfluenceOf(live), inputs.realizedDailyNetUsd, oneOffCostUsd),
     // 重开后可执行锁定收益：重开模拟的 estSpreadApr（已扣结算费，未扣 taker 费
     // —— taker 费在一次性成本里单列，不双算）。
     reopenSpreadApr,

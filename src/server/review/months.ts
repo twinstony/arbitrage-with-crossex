@@ -106,16 +106,17 @@ function valueAtMonthEnd(store: ReviewStoreData, month: string): ReviewValuePoin
   }
   const end = monthEndMs(month);
   // 月末 ±24h 内的快照候选：标记结算冻结月（end <= now）才采用。
-  const cnsDay = new Date(end + 8 * 3_600_000).getTime();
-  const candidates = store.snapshots.filter((s) => Math.abs(s.atMs - cnsDay) <= 24 * 3_600_000 && s.netUsd !== null);
-  const best = candidates.sort((a, b) => Math.abs(a.atMs - cnsDay) - Math.abs(b.atMs - cnsDay))[0];
+  // 基准直接用真实月末 end（round-1 小项：此前以 end+8h 为基准，窗口漂移为
+  // [end−16h, end+32h] 且「距月末」少报 8h）。
+  const candidates = store.snapshots.filter((s) => Math.abs(s.atMs - end) <= 24 * 3_600_000 && s.netUsd !== null);
+  const best = candidates.sort((a, b) => Math.abs(a.atMs - end) - Math.abs(b.atMs - end))[0];
   if (best) {
     return {
       usd: best.netUsd,
       borrowUsd: best.borrowUsd,
       source: 'SNAPSHOT',
       precisionUsd: null,
-      note: `服务端快照，距月末 ${Math.round(Math.abs(best.atMs - cnsDay) / 60_000)} 分钟`,
+      note: `服务端快照，距月末 ${Math.round(Math.abs(best.atMs - end) / 60_000)} 分钟`,
       atMs: best.atMs,
     };
   }

@@ -469,6 +469,7 @@ export function ReviewPanel() {
           <span className="num">{t('review.debt.last30')}: {interest.last30.usdTotal === null ? '—' : fmtUsd(interest.last30.usdTotal)}</span>
           <span className="num">{t('review.debt.sinceStart')}: {interest.sinceStart.usdTotal === null ? '—' : fmtUsd(interest.sinceStart.usdTotal)}</span>
         </div>
+        <DegradeList items={interest.degraded} />
         <DegradeList items={debt.degrade} />
       </Card>
 

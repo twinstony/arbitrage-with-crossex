@@ -2422,7 +2422,7 @@ export interface ReviewResponse {
   cumulative: ReviewCumulative;
   realized: { mtd: number | null; full: number | null };
   attribution: { mtd: ReviewAttribution; full: ReviewAttribution };
-  interest: { last7: ReviewInterestWindow; last30: ReviewInterestWindow; sinceStart: ReviewInterestWindow };
+  interest: { last7: ReviewInterestWindow; last30: ReviewInterestWindow; sinceStart: ReviewInterestWindow; degraded: string[] };
   debt: {
     rows: ReviewDebtRow[];
     totalBorrowUsd: number;

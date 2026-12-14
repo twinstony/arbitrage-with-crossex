@@ -19,7 +19,7 @@ import { REVIEW_START_MS, ReviewFile, type ReviewFlowRow, type ReviewMonthInput,
 import { createReviewReaders, type ReviewReaders } from '../review/read';
 import { buildAttribution, realizedNetUsd, STABLE_COINS, type ReviewAttribution } from '../review/attribution';
 import { buildMonthlyTable, buildCumulative, type ReviewMonthRow, type ReviewCumulative } from '../review/months';
-import { debtInfluenceOf, buildReopenComparison, type ReviewReopenComparison } from '../review/reopen';
+import { debtInfluenceOf, buildReopenComparison, reopenDebtOutcome, type ReviewReopenComparison } from '../review/reopen';
 import type { ReviewDebtRow } from '../review/read';
 import { touchOf } from '../../core/estimate/books';
 import { checkBookOf } from '../deepBook';
@@ -37,7 +37,7 @@ const parseBodyNum = (v: unknown, name: string): number | null => {
 
 const REVIEW_MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
-/** 重开后每日预计净收益的分母来源：当月 MTD 满 7 天用当月，否则用累计（满 30 天）。 */
+/** 重开后每日预计净收益的已实现部分：日均（当月 MTD 满 7 天用当月，否则用累计满 30 天）。 */
 function estimateDailyNetUsd(months: ReviewMonthRow[], cumulative: ReviewCumulative, nowMs: number): { usd: number | null; basis: string } {
   const current = months.find((m) => m.isCurrent);
   if (current && current.netPnl !== null) {
@@ -94,9 +94,7 @@ export function reviewRoutes(deps: AppDeps) {
       }
 
       // 3. 归因（两个窗口，5 分钟 TTL）。
-      const monthStartMs = nowMs;
       const currentMonth = new Date(nowMs + 8 * 3_600_000).toISOString().slice(0, 7);
-      void monthStartMs;
       const mtdStartMs = Date.parse(`${currentMonth}-01T00:00:00+08:00`);
       const attribution = {
         mtd: (
@@ -120,72 +118,79 @@ export function reviewRoutes(deps: AppDeps) {
       const cumulative = buildCumulative({ store, nowMs, liveNetUsd: live.netUsd, liveBorrowUsd: live.borrowUsd, liveStrategyCapitalUsd: live.strategyCapitalUsd });
 
       // 5. 债务影响：逐币实时 + 7/30 天与起点以来实付利息（5 分钟 TTL）。
+      // 单个窗口读取失败只降级该窗口（缺口 + 原因），不把整个 /api/review
+      // 打成 4xx/5xx（round-1 阻断项 2）。
+      const interestDegrade: string[] = [];
+      const interestWindow = async (key: string, label: string, fromMs: number) => {
+        try {
+          return (
+            await deps.cache.get(key, REVIEW_HEAVY_TTL, async () => {
+              const { rows } = await readers.interestWithin(fromMs, nowMs);
+              return interestByCoin(rows);
+            })
+          ).value;
+        } catch (err) {
+          interestDegrade.push(`债息窗口（${label}）读取失败：${err instanceof Error ? err.message : String(err)}；该窗口按缺口展示`);
+          return { items: [], usdTotal: null };
+        }
+      };
       const interest = {
-        last7: (
-          await deps.cache.get('review:interest:7', REVIEW_HEAVY_TTL, async () => {
-            const { rows } = await readers.interestWithin(nowMs - 7 * 86_400_000, nowMs);
-            return interestByCoin(rows);
-          })
-        ).value,
-        last30: (
-          await deps.cache.get('review:interest:30', REVIEW_HEAVY_TTL, async () => {
-            const { rows } = await readers.interestWithin(nowMs - 30 * 86_400_000, nowMs);
-            return interestByCoin(rows);
-          })
-        ).value,
-        sinceStart: (
-          await deps.cache.get('review:interest:start', REVIEW_HEAVY_TTL, async () => {
-            const { rows } = await readers.interestWithin(REVIEW_START_MS, nowMs);
-            return interestByCoin(rows);
-          })
-        ).value,
+        last7: await interestWindow('review:interest:7', '近 7 天', nowMs - 7 * 86_400_000),
+        last30: await interestWindow('review:interest:30', '近 30 天', nowMs - 30 * 86_400_000),
+        sinceStart: await interestWindow('review:interest:start', '起点以来', REVIEW_START_MS),
+        degraded: interestDegrade,
       };
 
       const debt = debtInfluenceOf(live);
 
       // 6. 重开比较（5 分钟 TTL；逐腿用实时盘口与 pair 模拟器）。
-      const reopen = (
+      // 已实现日均先算好：缓存命中时也要用它做债息侧的同源覆盖。
+      const daily = estimateDailyNetUsd(months, cumulative, nowMs);
+      const comparison = (
         await deps.cache.get('review:reopen', REVIEW_HEAVY_TTL, async () => {
           // 重开比较需要的当前腿来自全期资产视图（perpOpen/borosOpen 都是当前持仓）。
           const assetView = await readers.assetView(Math.floor(REVIEW_START_MS / 1000), false).catch(() => null);
-        const perpLegs = (assetView?.assets.flatMap((g) => g.perpOpen) ?? []).map((p) => ({
-          symbol: p.symbol,
-          venue: p.venue,
-          side: p.side,
-          notionalUsd: p.notionalUsd,
-        }));
-        const borosLegs = (assetView?.assets.flatMap((g) => g.borosOpen) ?? []).map((b) => ({
-          marketId: b.marketId,
-          venue: b.venue,
-          side: b.side,
-          sizeToken: b.sizeToken,
-          collateral: b.collateral,
-          notionalUsd: b.notionalUsd,
-        }));
-        const symbols = [...new Set(perpLegs.map((p) => p.symbol))];
-        const books = new Map<string, Awaited<ReturnType<typeof checkBookOf>>>();
-        for (const symbol of symbols) books.set(symbol, await checkBookOf(deps, symbol));
-        const address = configuredRoot();
-        const daily = estimateDailyNetUsd(months, cumulative, nowMs);
-        const comparison = await buildReopenComparison(deps, readers, {
-          live,
-          perpLegs,
-          borosLegs,
-          books,
-          borosAddress: address && /^0x[0-9a-fA-F]{40}$/.test(address) ? address.toLowerCase() : null,
-          recent30dNetUsd: daily.usd,
-          simulateBoros: simulateOverride ?? (async (addr, intent, legs) => {
-            try {
-              const { simulation } = await pricer.priceRequest({ address: addr, intent, legs }, false);
-              return simulation;
-            } catch {
-              return null;
-            }
-          }),
-        });
-        return { ...comparison, dailyNetBasis: daily.basis };
+          const perpLegs = (assetView?.assets.flatMap((g) => g.perpOpen) ?? []).map((p) => ({
+            symbol: p.symbol,
+            venue: p.venue,
+            side: p.side,
+            notionalUsd: p.notionalUsd,
+          }));
+          const borosLegs = (assetView?.assets.flatMap((g) => g.borosOpen) ?? []).map((b) => ({
+            marketId: b.marketId,
+            venue: b.venue,
+            side: b.side,
+            sizeToken: b.sizeToken,
+            collateral: b.collateral,
+            notionalUsd: b.notionalUsd,
+          }));
+          const symbols = [...new Set(perpLegs.map((p) => p.symbol))];
+          const books = new Map<string, Awaited<ReturnType<typeof checkBookOf>>>();
+          for (const symbol of symbols) books.set(symbol, await checkBookOf(deps, symbol));
+          const address = configuredRoot();
+          const inner = await buildReopenComparison(deps, readers, {
+            live,
+            perpLegs,
+            borosLegs,
+            books,
+            borosAddress: address && /^0x[0-9a-fA-F]{40}$/.test(address) ? address.toLowerCase() : null,
+            realizedDailyNetUsd: daily.usd,
+            simulateBoros: simulateOverride ?? (async (addr, intent, legs) => {
+              try {
+                const { simulation } = await pricer.priceRequest({ address: addr, intent, legs }, false);
+                return simulation;
+              } catch {
+                return null;
+              }
+            }),
+          });
+          return { ...inner, dailyNetBasis: daily.basis };
         })
       ).value;
+      // 同源覆盖（round-1 交付提醒）：债息节省/每日净收益/回本天数用本次请求
+      // 的即时 debt 与 daily 重算 —— 缓存窗口（5 分钟）内 borrowUsd、利率、净值
+      // 变化时，「债务影响」与「重开比较」两处仍取同一来源。
+      const reopen = { ...comparison, ...reopenDebtOutcome(debt, daily.usd, comparison.oneOffCostUsd) };
 
       return reply.ok({
         startMs: REVIEW_START_MS,

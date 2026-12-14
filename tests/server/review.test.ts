@@ -204,6 +204,28 @@ describe('数据与校准 PUT 接口', () => {
     expect(res.json().data.snapshots.length).toBe(1);
   });
 
+  it('interest 窗口读取失败 → HTTP 200 + 该窗口缺口 + 降级原因（不整页报错）', async () => {
+    const readers = fakeReaders({
+      interestWithin: async () => {
+        throw new Error('Gate API error (HTTP 401) [INVALID_KEY]');
+      },
+    });
+    app = makeReviewApp(readers);
+    // get() 内部断言 200 —— 此前的 bug 是 interest 读取抛错把整页打成 401/503。
+    const { data } = await get(app);
+    const interest = data.interest as { last7: { usdTotal: number | null }; last30: { usdTotal: number | null }; sinceStart: { usdTotal: number | null }; degraded: string[] };
+    expect(interest.last7.usdTotal).toBeNull();
+    expect(interest.last30.usdTotal).toBeNull();
+    expect(interest.sinceStart.usdTotal).toBeNull();
+    expect(interest.degraded).toHaveLength(3);
+    expect(interest.degraded.join()).toContain('INVALID_KEY');
+    // 页面其余部分不受影响：live 与快照落盘照常。
+    const live = data.live as { netUsd: number | null };
+    expect(live.netUsd).toBeCloseTo(21_067.51, 6);
+    const snapshots = (await app.inject({ method: 'GET', url: '/api/review/snapshots', headers: HOST })).json().data.snapshots;
+    expect(snapshots.length).toBe(1);
+  });
+
   it('live 降级：账户读取失败时 netUsd 为 null 且降级原因可见（不以 0 伪装）', async () => {
     const readers = fakeReaders({ live: async () => fakeLive({ crossexUsd: null, netUsd: null, marginUsedUsd: null, degraded: ['CrossEx 账户读取失败'] }) });
     app = makeReviewApp(readers);
