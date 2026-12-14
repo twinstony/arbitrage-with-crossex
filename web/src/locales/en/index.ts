@@ -5,6 +5,7 @@ import assets from './assets.json';
 import common from './common.json';
 import errors from './errors.json';
 import opportunities from './opportunities.json';
+import review from './review.json';
 import pairTicket from './pairTicket.json';
 import trade from './trade.json';
 
@@ -14,6 +15,6 @@ import trade from './trade.json';
  * exists only in another language fails the typecheck, and one missing from
  * another language fails `locales.test.ts`.
  */
-const en = { accounts, app, assetCard, assets, common, errors, opportunities, pairTicket, trade };
+const en = { accounts, app, assetCard, assets, common, errors, opportunities, pairTicket, review, trade };
 
 export default en;

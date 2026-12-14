@@ -17,6 +17,7 @@ import { TableSkeleton } from './components/Skeleton';
 import { ACTIVE_TAB_KEY, isTabId, TabBar, TabPanel, type TabId } from './components/TabBar';
 import { readJson, writeJson } from './lib/storage';
 import { BalancesPanel } from './panels/BalancesPanel';
+import { ReviewPanel } from './panels/ReviewPanel';
 import { FeesPanel } from './panels/FeesPanel';
 import { OpenOrdersPanel } from './panels/OpenOrdersPanel';
 import { OpportunitiesPanel } from './panels/OpportunitiesPanel';
@@ -196,6 +197,9 @@ export default function App({ settingsOpenOnMount = false }: { settingsOpenOnMou
                   <TabPanel id="fees" active={activeTab === 'fees'}>
                     <FeesPanel />
                   </TabPanel>
+                  <TabPanel id="review" active={activeTab === 'review'}>
+                    <ReviewPanel />
+                  </TabPanel>
                 </>
               )}
             </section>
@@ -320,6 +324,7 @@ function HeaderBar({
               { id: 'orders', label: t('app.tabs.openOrders'), badge: ordersBadge },
               { id: 'trades', label: t('app.tabs.trades') },
               { id: 'fees', label: t('app.tabs.fees') },
+              { id: 'review', label: t('app.tabs.review') },
             ]}
           />
           <span className="ml-auto flex shrink-0 items-center gap-2">

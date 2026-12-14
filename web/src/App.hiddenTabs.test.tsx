@@ -30,6 +30,7 @@ const TAB_POLLS: Record<TabId, readonly string[]> = {
   orders: [],
   trades: ['/api/trades'],
   fees: [],
+  review: [],
 };
 
 const HEADER_POLLS = ['/api/account', '/api/positions', '/api/orders/open', '/api/rebalance', '/api/alerts'];

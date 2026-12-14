@@ -2267,3 +2267,194 @@ export interface TwapInput {
   sliceQty?: string;
   slices?: number;
 }
+
+// ---------------------------------------------------------------------------
+// GET /api/review · PUT /api/review/{month,flow,ref} · DELETE /api/review/flow/:id
+// 组合复盘（issue #14；docs/adr/0003）。镜像 src/server/review 的 payload。
+// ---------------------------------------------------------------------------
+
+export type ReviewValueSource = 'USER' | 'CURVE_ESTIMATE' | 'SNAPSHOT' | 'GAP' | 'LIVE';
+
+export interface ReviewValuePoint {
+  usd: number | null;
+  borrowUsd: number | null;
+  source: ReviewValueSource;
+  precisionUsd?: number | null;
+  note?: string;
+  atMs?: number;
+}
+
+export type ReviewQuality = 'real' | 'user' | 'estimate' | 'gap';
+
+export interface ReviewDietz {
+  fraction: number;
+  annualized: number;
+  shortPeriod: boolean;
+}
+
+export interface ReviewStrategyDietz {
+  annualized: number;
+  capitalUsd: number;
+  shortPeriod: boolean;
+}
+
+export interface ReviewMonthRow {
+  month: string;
+  startMs: number;
+  endMs: number;
+  v0: ReviewValuePoint;
+  v1: ReviewValuePoint;
+  depositsUsd: number;
+  withdrawalsUsd: number;
+  internalUsd: number;
+  netPnl: number | null;
+  realizedNetPnl: number | null;
+  dietz: ReviewDietz | null;
+  strategyDietz: ReviewStrategyDietz | null;
+  ref: { pageUsd: number | null; sumUsd: number | null; diffUsd: number | null } | null;
+  quality: ReviewQuality;
+  degrade: string[];
+  isCurrent: boolean;
+}
+
+export interface ReviewCumulative {
+  startMs: number;
+  v0: ReviewValuePoint;
+  v1: ReviewValuePoint;
+  depositsUsd: number;
+  withdrawalsUsd: number;
+  netPnl: number | null;
+  dietz: ReviewDietz | null;
+  strategyDietz: ReviewStrategyDietz | null;
+  quality: ReviewQuality;
+  degrade: string[];
+}
+
+export interface ReviewLedgerItem {
+  coin: string;
+  change: number;
+  count: number;
+  usd: number | null;
+}
+
+export interface ReviewLedgerGroup {
+  type: string;
+  label: string | null;
+  items: ReviewLedgerItem[];
+  usd: number | null;
+}
+
+export interface ReviewAttribution {
+  fromMs: number;
+  toMs: number;
+  ledgerCapped: boolean;
+  groups: ReviewLedgerGroup[];
+  boros: { settleUsd: number; settleFeeUsd: number; rebateUsd: number; tradePnlUsd: number; tradeFeeUsd: number } | null;
+  perp: { closedPnlUsd: number; closedFundingUsd: number; closedFeesUsd: number; closedCount: number } | null;
+  degrade: string[];
+}
+
+export interface ReviewDebtRow {
+  coin: string;
+  venue: string;
+  borrowUsd: number;
+  ratePerYear: number | null;
+  interestPerDayUsd: number;
+}
+
+export interface ReviewInterestWindow {
+  items: Array<{ coin: string; usd: number | null; raw: number }>;
+  usdTotal: number | null;
+}
+
+export interface ReviewLegCost {
+  name: string;
+  venue: string;
+  kind: 'CLOSE' | 'REOPEN';
+  feeUsd: number | null;
+  slippageUsd: number | null;
+  degrade: string[];
+}
+
+export interface ReviewReopenComparison {
+  atMs: number;
+  legs: ReviewLegCost[];
+  oneOffCostUsd: number | null;
+  oneOffDegrade: string[];
+  interestSavings: { days: number; usd: number | null }[];
+  currentInterestPerDayUsd: number;
+  dailyNetAfterUsd: number | null;
+  dailyNetBasis?: string;
+  recoveryDaysUsd: number | null;
+  reopenSpreadApr: number | null;
+  reopenCollateral: string | null;
+  reopenNotionalUsd: number | null;
+  blocked: string[];
+  degrade: string[];
+}
+
+export interface ReviewLiveSnapshot {
+  atMs: number;
+  crossexUsd: number | null;
+  borosUsd: number | null;
+  walletUsd: number | null;
+  netUsd: number | null;
+  borrowUsd: number;
+  marginUsedUsd: number | null;
+  strategyCapitalUsd: number | null;
+  debts: ReviewDebtRow[];
+  degraded: string[];
+  stale: boolean;
+}
+
+export interface ReviewAuditRow {
+  atMs: number;
+  action: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface ReviewResponse {
+  startMs: number;
+  startIso: string;
+  nowMs: number;
+  months: ReviewMonthRow[];
+  cumulative: ReviewCumulative;
+  realized: { mtd: number | null; full: number | null };
+  attribution: { mtd: ReviewAttribution; full: ReviewAttribution };
+  interest: { last7: ReviewInterestWindow; last30: ReviewInterestWindow; sinceStart: ReviewInterestWindow };
+  debt: {
+    rows: ReviewDebtRow[];
+    totalBorrowUsd: number;
+    interestPerDayUsd: number;
+    savings: { days: number; usd: number | null }[];
+    degrade: string[];
+  };
+  reopen: ReviewReopenComparison;
+  live: ReviewLiveSnapshot;
+  audit: ReviewAuditRow[];
+}
+
+export interface ReviewMonthInputBody {
+  month: string;
+  endEquityUsd: number | null;
+  endBorrowUsd: number | null;
+  source: 'USER' | 'CURVE_ESTIMATE';
+  precisionUsd?: number | null;
+  note?: string;
+}
+
+export interface ReviewFlowBody {
+  id?: string;
+  kind: 'DEPOSIT' | 'WITHDRAW' | 'INTERNAL';
+  atMs: number;
+  amountUsd: number;
+  note?: string;
+}
+
+export interface ReviewRefBody {
+  month: string;
+  pageUsd: number | null;
+  sumUsd: number | null;
+  note?: string;
+}

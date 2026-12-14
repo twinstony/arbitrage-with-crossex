@@ -17,6 +17,10 @@ import { useToast } from '../components/Toast';
 import { uuid } from '../lib/uuid';
 import { stoppingTwap } from '../trade/twapJob';
 import type {
+  ReviewMonthInputBody,
+  ReviewFlowBody,
+  ReviewRefBody,
+  ReviewResponse,
   AssetBorosMargin,
   AssetViewPrefs,
   AssetViewResponse,
@@ -100,6 +104,7 @@ export const qk = {
   activeDeals: ['deals', 'active'] as const,
   alerts: ['alerts'] as const,
   rebalance: ['rebalance'] as const,
+  review: ['review'] as const,
   twap: ['twap'] as const,
   transfer: ['transfer'] as const,
   telegram: ['telegram'] as const,
@@ -1211,3 +1216,24 @@ export function useCancelTelegramLink() {
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// GET /api/review · PUT /api/review/{month,flow,ref} — 组合复盘（issue #14）。
+// 复盘页的重算在服务端走 5 分钟缓存，这里 60s 轮询一次、tab 隐藏即停。
+// ---------------------------------------------------------------------------
+
+export function useReview() {
+  const shown = useTabActive();
+  return useQuery({
+    queryKey: qk.review,
+    queryFn: () => fetchJson<ReviewResponse>('/review'),
+    enabled: (query) => canFetch(shown, query),
+    refetchInterval: shown ? 60_000 : false,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export const putReviewMonth = (body: ReviewMonthInputBody): Promise<unknown> => putJson('/review/month', body);
+export const putReviewFlow = (body: ReviewFlowBody): Promise<unknown> => putJson('/review/flow', body);
+export const deleteReviewFlow = (id: string): Promise<unknown> => del(`/review/flow/${encodeURIComponent(id)}`);
+export const putReviewRef = (body: ReviewRefBody): Promise<unknown> => putJson('/review/ref', body);

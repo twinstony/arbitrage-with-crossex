@@ -5,9 +5,10 @@ import assets from './assets.json';
 import common from './common.json';
 import errors from './errors.json';
 import opportunities from './opportunities.json';
+import review from './review.json';
 import pairTicket from './pairTicket.json';
 import trade from './trade.json';
 
-const zhCN = { accounts, app, assetCard, assets, common, errors, opportunities, pairTicket, trade };
+const zhCN = { accounts, app, assetCard, assets, common, errors, opportunities, pairTicket, review, trade };
 
 export default zhCN;
