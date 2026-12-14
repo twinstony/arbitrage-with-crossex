@@ -33,6 +33,7 @@ import { positionsRoutes } from './routes/positions';
 import { previewRoutes } from './routes/preview';
 import { rebateRoutes } from './routes/rebate';
 import { rebalanceRoutes } from './routes/rebalance';
+import { reviewRoutes } from './routes/review';
 import { twapRoutes } from './routes/twap';
 import { symbolsRoutes } from './routes/symbols';
 import { shareLinkRoutes } from './routes/shareLink';
@@ -107,6 +108,11 @@ export interface AppDeps {
   updateCheck?: { current: string | null; disabled?: boolean };
   /** `interest` absent keeps the all-time interest ledger in memory: tests only. */
   rebalance?: { jobs: JobFile; interest?: InterestFile; sleep?: (ms: number) => Promise<void>; onDone?: () => void };
+  /** 组合复盘的注入 seam：假 readers / 假 Boros 模拟器（测试镜像真实 schema）。 */
+  review?: {
+    readers?: import('./review/read').ReviewReaders;
+    simulateBoros?: import('./review/reopen').ReopenInputs['simulateBoros'];
+  };
   /** Every TWAP, in its own store beside the rebalance job. */
   twaps?: { jobs: TwapStore; sleep?: (ms: number) => Promise<void>; onDone?: () => void; watch?: SleepWatch };
   transfer?: { jobs: TransferFile; sleep?: (ms: number) => Promise<void>; onDone?: () => void };
@@ -268,6 +274,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     previewRoutes,
     dealsRoutes,
     rebalanceRoutes,
+    reviewRoutes,
     twapRoutes,
     transferRoutes,
     versionRoutes,
