@@ -67,6 +67,8 @@ const view = (notionalUsd: number, convertLoss?: AssetViewResponse['convertLoss'
   supportedCoins: ['ETH', 'SOL'],
   earliestSec: JUNE,
   coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
+  perpAvailable: true,
+  perpClosedAvailable: true,
   interest: { paidUsd: 0, byCoin: {}, coversFromSec: 0, available: true },
   convertLoss,
   warnings: [],

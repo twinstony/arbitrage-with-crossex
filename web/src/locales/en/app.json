@@ -10,7 +10,8 @@
     "accounts": "Accounts",
     "openOrders": "Limit orders",
     "trades": "Trades",
-    "fees": "Fees"
+    "fees": "Fees",
+    "review": "Review"
   },
   "orderTicket": "Order ticket",
   "orderTicketTitle": "Free-form Boros and CrossEx orders.",

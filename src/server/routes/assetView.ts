@@ -325,6 +325,15 @@ export interface AssetViewOut {
     coversFromSec: number;
     available: boolean;
   };
+  /** False when the open-positions read failed — perp legs are ABSENT from
+   * the view (Boros side only), not zero. Server-side consumers (review
+   * attribution / reopen comparison) must treat missing perp legs as a data
+   * gap, never as "no positions". */
+  perpAvailable: boolean;
+  /** False when the closed-positions history read failed (skipped entirely
+   * when the open-positions read failed) — perpClosed windows are then empty
+   * because data is missing, not because nothing closed in the window. */
+  perpClosedAvailable: boolean;
   warnings: string[];
 }
 
@@ -1493,6 +1502,8 @@ export function createAssetViewBuilder(deps: AppDeps) {
       supportedCoins: [...SUPPORTED_COINS],
       interest,
       convertLoss,
+      perpAvailable,
+      perpClosedAvailable: perpAvailable && closedAvailable,
       earliestSec,
       coverage: {
         settlementsFromSec: settlements.coversFromSec,

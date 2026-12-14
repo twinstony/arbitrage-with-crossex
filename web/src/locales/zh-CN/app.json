@@ -9,7 +9,8 @@
     "accounts": "账户",
     "openOrders": "限价单",
     "trades": "成交记录",
-    "fees": "手续费"
+    "fees": "手续费",
+    "review": "组合复盘"
   },
   "orderTicket": "手动下单",
   "orderTicketTitle": "手动自定义下单（Boros 和 CrossEx）。",

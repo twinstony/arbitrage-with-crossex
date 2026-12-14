@@ -706,6 +706,25 @@ describe('GET /api/asset-view/:address', () => {
     expect(eth.perpOpen).toHaveLength(2);
     expect(eth.perpClosed).toHaveLength(0);
     expect(data.warnings.join(' ')).toMatch(/closed-position history/i);
+    // Structured gap signals: opens readable, closed history missing.
+    expect(data.perpAvailable).toBe(true);
+    expect(data.perpClosedAvailable).toBe(false);
+  });
+
+  it('flags missing perp legs structurally when the open-positions read fails', async () => {
+    app = makeTestApp({ borosFetch: borosStub(borosBodies()) });
+    mockGateGet('/positions', { status: 401, body: { label: 'INVALID_KEY', message: 'Invalid credentials' } });
+    mockGateGet('/history_margin_interests', { body: [] }).persist();
+    mockGateGet('/history_trades', { body: [] }).persist();
+
+    const res = await get(`/api/asset-view/${ADDR}`);
+    expect(res.statusCode).toBe(200);
+    const { data } = res.json();
+    // Perp legs are ABSENT (Boros side only) — never zero.
+    expect(data.assets.every((a: { perpOpen: unknown[] }) => a.perpOpen.length === 0)).toBe(true);
+    expect(data.perpAvailable).toBe(false);
+    expect(data.perpClosedAvailable).toBe(false);
+    expect(data.warnings.join(' ')).toMatch(/Gate positions/i);
   });
 
   it('resolves a MATURED (delisted) market by id so its history keeps its asset', async () => {

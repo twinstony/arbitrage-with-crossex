@@ -426,6 +426,8 @@ export const assetView: AssetViewResponse = {
   supportedCoins: ['ETH', 'HYPE', 'BTC'],
   earliestSec: null,
   coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
+  perpAvailable: true,
+  perpClosedAvailable: true,
   warnings: [],
 };
 
