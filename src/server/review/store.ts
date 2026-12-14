@@ -242,7 +242,7 @@ export class ReviewFile {
   /** 每日快照：同日（UTC+8）替换旧值，月末那条自动成为下月期初候选。 */
   appendSnapshot(snapshot: ReviewSnapshot): ReviewStoreData {
     const day = cnsDayKey(snapshot.atMs);
-    return this.mutate(`snapshot:${day}`, null, (prev) => ({
+    return this.mutate(`snapshot:${day}`, null, snapshot, (prev) => ({
       ...prev,
       snapshots: [...prev.snapshots.filter((s) => cnsDayKey(s.atMs) !== day), snapshot].slice(-730),
     }));
