@@ -39,6 +39,10 @@ const emptyAssetView = (): AssetViewOut => ({
   assets: [],
   supportedCoins: [],
   earliestSec: null,
+  coverage: { settlementsFromSec: 0, perpClosedFromSec: 0, borosTxnsComplete: true, backfilling: false },
+  interest: { paidUsd: 0, byCoin: {}, coversFromSec: 0, available: true },
+  convertLoss: { lossUsd: 0, count: 0, coversFromSec: 0, available: true },
+  warnings: [],
 });
 
 const fakeReaders = (over: Partial<ReviewReaders> = {}): ReviewReaders => ({
@@ -57,7 +61,9 @@ const fakeReaders = (over: Partial<ReviewReaders> = {}): ReviewReaders => ({
   ...over,
 });
 
-const makeReviewApp = (readers: ReviewReaders, opts: { dataDir?: string; simulateBoros?: Parameters<NonNullable<Parameters<typeof makeTestApp>[0]['review']>['simulateBoros']>[3] } = {}): FastifyInstance =>
+type SimulateBoros = NonNullable<Parameters<typeof makeTestApp>[0]>['review'] extends { simulateBoros?: infer S } | undefined ? S : never;
+
+const makeReviewApp = (readers: ReviewReaders, opts: { dataDir?: string; simulateBoros?: SimulateBoros } = {}): FastifyInstance =>
   makeTestApp({
     ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
     review: { readers, ...(opts.simulateBoros ? { simulateBoros: opts.simulateBoros } : {}) },
@@ -271,6 +277,7 @@ describe('数据与校准 PUT 接口', () => {
                 liquidationApr: null,
                 suggestedLiquidationApr: null,
                 toSuggestedUsd: null,
+                toSuggestedToken: null,
                 marginMode: 'cross',
                 settleUsd: 0,
                 mtmUsd: 5,
