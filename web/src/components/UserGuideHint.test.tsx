@@ -15,7 +15,7 @@ function show(props: { enabled?: boolean; onOpen?: () => void } = {}) {
   return onOpen;
 }
 
-const hint = () => screen.queryByRole('dialog', { name: 'New here?' });
+const hint = () => screen.queryByRole('note', { name: 'New here?' });
 
 beforeEach(() => {
   localStorage.clear();

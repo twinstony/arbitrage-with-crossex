@@ -59,8 +59,10 @@ export function UserGuideHint({ enabled, onOpen }: { enabled: boolean; onOpen: (
   };
 
   return (
+    // A non-modal note, not a dialog: app-level tests assume at most one
+    // dialog (a consent/settings modal) is open at a time.
     <div
-      role="dialog"
+      role="note"
       aria-label={t('app.guideHint.title')}
       className="fixed right-5 top-24 z-50 w-[300px] rounded border border-info/60 bg-ink-900 p-4"
     >
