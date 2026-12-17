@@ -699,6 +699,30 @@ describe('send failures', () => {
     await service.tick();
     expect(asks).toBe(0);
   });
+
+  it('GET /sharing while Off asks Boros nothing, and the answer shape stays', async () => {
+    let asks = 0;
+    const service = makeService({ checkLogin: async () => { asks++; return true; } });
+    const app = chatApp(service, chatUpstream().chatFetch);
+    const res = await app.inject({ method: 'GET', url: '/api/sharing', headers: HOST });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data).toEqual({ on: false, saved: false, locked: null, asked: false, lastSentAt: null, lastError: null });
+    expect(asks).toBe(0);
+  });
+
+  it('turning Off through PUT asks Boros nothing; turning On still does', async () => {
+    const status = linkedStatus();
+    let asks = 0;
+    const service = makeService({ status, checkLogin: async () => { asks++; return true; } });
+    const app = chatApp(service, chatUpstream().chatFetch);
+    const res = await app.inject({ method: 'PUT', url: '/api/sharing', headers: HOST, payload: { on: false } });
+    expect(res.statusCode).toBe(200);
+    expect(asks).toBe(0);
+    const on = await app.inject({ method: 'PUT', url: '/api/sharing', headers: HOST, payload: { on: true } });
+    expect(on.statusCode).toBe(200);
+    expect(on.json().data).toMatchObject({ on: true, saved: true, locked: null });
+    expect(asks).toBe(1);
+  });
 });
 
 describe('backend formats', () => {

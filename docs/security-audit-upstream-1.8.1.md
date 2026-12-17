@@ -12,15 +12,17 @@
 ## 1. 结论摘要
 
 **未发现私钥 / 助记词 / API key 外泄、未授权上传、Off 状态外发请求等高危问题。**
-发现 3 个中低风险问题（见 §7），均不阻止按现状合入；合入后功能默认关闭，
+发现 3 个低/中低风险问题（见 §7）；owner 已决定**接受 F1–F3 按现状合入本 PR**
+（F3 需报告上游，本地不修复、不算已修复）。合入后功能默认关闭，
 升级不改变默认值，安全模型成立。
 
 | 维度 | 结论 |
 | --- | --- |
 | 默认状态 | Off，升级后保持 Off（含兼容旧文件的显式降级路径） |
-| Off 时外发请求 | 零（有测试证明） |
+| Off 时外发请求 | 零（有测试证明，含 GET /api/sharing 路径） |
 | 发送内容 | 持仓/余额/行动/成交/错误（自由文本经 mask）+ 版本/平台/终端 ID |
 | 发送去向 | 仅 `api-boros.pendle.finance`（快照/事件）与 `api-v2.pendle.finance`（聊天/投票） |
+| 第三方处理者 | 聊天问答（问题 + 持仓/余额上下文）经 `api-v2.pendle.finance` 由 Google AI 处理；Pendle 保留问答与评分（Consent 弹窗与 README 已披露） |
 | 认证 | Boros agent key 的 EIP-712 签名（与交易代理同一套授权） |
 | 本地持久化 | 队列文件 owner-only 权限；Off 时立即删除；无密钥落盘 |
 | 跨钱包隔离 | 单钱包队列，换钱包即丢弃旧队列 |
@@ -39,9 +41,13 @@
   “that consent covered one wallet only, so it reads as Off”）。
 - Fork 仓库此前从未包含该文件（sharing 是 1.8.1 新增目录），升级即全新
   创建 → **升级后自动处于 Off，不存在“默认继承开启”路径**。
-- Turn on 的门槛：`PUT /api/sharing` 中 `service.checkLogin()` 必须先通过，
+- Turn on 的门槛：`PUT /api/sharing`（on=true）中 `service.checkLogin()` 必须先通过，
   且 `lockOf()` 要求 Boros 已登录 + 该钱包的 Telegram 播报已同步
   （`telegramSyncs()`）；未登录或未同步时返回 409（`LOCKED_MESSAGE`）。
+  **Off guard（本 Fork 修订新增）**：GET /api/sharing 仅在 `saved` 为 On 时
+  才调用 `checkLogin()`；PUT 仅在 `on === true` 时调用。Off 时页面轮询
+  不再触发 Boros agent-approval 读（回归测试见 §6 Off 段）。API 响应
+  形状不变（`SharingState` 同字段）。
 - 页面侧：`web/src/chat/ConsentModal.tsx` 显式列出全部发送字段组后才提供
   Turn on 按钮；`offersSharing()` 只在 `!saved && !asked && locked===null`
   时展示邀请卡；“Not now” 通过 `POST /api/sharing/asked` 永久记录
@@ -100,7 +106,7 @@ Boros agent 私钥、助记词、Telegram chat id、原始请求体。events 的
 | 快照 + 事件 | `https://api-boros.pendle.finance/apis/v1/crossex-sharing/{snapshots,events}` | `service.ts SHARING_BASE_URL`（`BOROS_NETWORK.apiBase`） |
 | 聊天流 | `https://api-v2.pendle.finance/bff/v1/proxy-external/chat-bot/arbitrage_tool/stream` | `chat.ts CHAT_STREAM_URL` |
 | 聊天投票 | 同 base `/upvote-bot` | `chat.ts CHAT_VOTE_URL` |
-| Boros 登录校验 | agent approval 读取（复用既有 Boros API） | `index.ts checkLogin` |
+| Boros 登录校验 | agent approval 读取（复用既有 Boros API） | `index.ts checkLogin`（仅在 On / Turn on 时触发；Off guard 见 §2） |
 
 - 传输：全部 https。无第三方 SDK（直接 `fetch`），无遥测 SDK，无 CDN 脚本。
 - 认证：每次快照/事件发送带 `signAgentAuth()` 的 EIP-712 `AgentMessage`
@@ -113,6 +119,11 @@ Boros agent 私钥、助记词、Telegram chat id、原始请求体。events 的
 - 授权边界：聊天路由不读取登录态以外任何东西；回答只回传文本，
   路由注释明示 “nothing in an answer is read as an action”，本地
   never 自动执行任何交易指令。
+- **第三方处理者（聊天）**：聊天问题连同 `renderSnapshotForChat` 生成的
+  持仓/余额上下文一起发到 `api-v2.pendle.finance` 的 chat-bot 代理，
+  由 **Google AI** 处理生成回答（ConsentModal 的 `chat.consent.chatGoogle`
+  即此披露，README 同步说明）。Pendle 侧保留问题、回答与投票
+  （upvote/downvote/regenerate/copy）记录（`chat.consent.chatKept`）。
 
 ## 5. 本地持久化与密钥暴露
 
@@ -132,7 +143,13 @@ Boros agent 私钥、助记词、Telegram chat id、原始请求体。events 的
 
 - **Off**：`setOn(false)` 立即 `abortAll('off')` 中止所有在途发送与聊天流、
   清 pending 事件与队列文件。`tick()` 首行 `read().ctx` 为 null 直接返回，
-  不发任何请求。聊天路由 403 “Turn on data sharing first.”。
+  不做 tick 登录检查、不发任何请求。聊天路由 403 “Turn on data sharing first.”。
+- **Off guard（本 Fork 修订）**：GET /api/sharing 在 Off 时不再触发
+  `checkLogin()` → Boros agent-approval 读；PUT 关闭（on=false）同样跳过。
+  回归测试：`tests/server/sharing.test.ts` “GET /sharing while Off asks
+  Boros nothing, and the answer shape stays” 与 “turning Off through PUT
+  asks Boros nothing; turning On still does”（mock `checkLogin` 计数为 0/1）。
+  既有 “asks Boros nothing while Off”（service.tick 路径）保留。
 - **登录变化 / key 失效**：`noticeLogin` 比对 `sha256(wallet|agentPrivateKey)`
   —— 任一变化 `abortAll('login')`；Boros 拒绝 agent key 时 `haltedFor`
   停止发送直至重新登录。聊天流 `runChat` 每帧后检查 `isLive()`。
@@ -143,7 +160,7 @@ Boros agent 私钥、助记词、Telegram chat id、原始请求体。events 的
 
 ## 7. 发现（按严重级别）
 
-### F1 — 中风险：`/sharing/events` 在 On 时接受页面自由提交的 `submit` 事件
+### F1 — 低中风险（接受）：`/sharing/events` 在 On 时接受页面自由提交的 `submit` 事件
 
 - **证据**：`src/server/routes/sharing.ts` `POST /sharing/events` 只校验
   sharing 为 On，字段白名单在 `parsePageEvent`/`parseSubmit`（`events.ts`）。
@@ -154,10 +171,9 @@ Boros agent 私钥、助记词、Telegram chat id、原始请求体。events 的
 - **影响**：污染 Pendle 侧行为统计（遥测投毒），不影响交易与资金。
 - **建议**：事件仅由页面真实交互产生，可保留；若要收紧，可对 `submit`
   事件加与 send 同一 `x-sharing-submit` 的关联校验（已有该 header 机制）。
-  最小回归测试：伪造 `submit` 事件体与真实点击对比（现状即可记录，
-  属于接受的风险，建议在 docs 记录即可）。
+- **处置**：owner 决定按现状接受，本 PR 不修复、不加固。
 
-### F2 — 低风险：`alerts` 事件以“每钱包每 id”幂等上报告警文本
+### F2 — 低风险（接受）：`alerts` 事件以“每钱包每 id”幂等上报告警文本
 
 - **证据**：`events.ts` `al-${alert.ts}-${alert.id}`；`maskOrNull` 已截断
   300 字符并脱敏长 hex/长串/数字。正则 `LONG_RUN` 要求“同时含字母和数字”
@@ -168,8 +184,9 @@ Boros agent 私钥、助记词、Telegram chat id、原始请求体。events 的
 - **建议**：维持现状可接受（本地已尽力脱敏 + 文本截断）；如要加固，
   在 `mask.ts` 增加已知账号后缀列表。回归测试：向 `maskFreeText`
   传入含已知 Gate 账户号的文本断言被掩码。
+- **处置**：owner 决定按现状接受，本 PR 不修复。
 
-### F3 — 低风险：agent 签名不覆盖请求体（EIP-712 只签时间戳）
+### F3 — 低风险（接受，待报上游）：agent 签名不覆盖请求体（EIP-712 只签时间戳）
 
 - **证据**：`rebateApi.ts` `signAgentAuth` 的 `AGENT_MESSAGE_TYPES` 仅含
   `timestamp`；body 与签名分开发送。
@@ -177,8 +194,8 @@ Boros agent 私钥、助记词、Telegram chat id、原始请求体。events 的
   除非后端侧另有校验）。
 - **影响**：在 TLS 被破坏的前提下，可篡改上报内容而签名仍有效；不新增
   私钥暴露。此为上游 API 契约，本地无法单方面收紧。
-- **建议**：报告上游；本地无需修复。回归测试（上游侧）：对被篡改 body
-  的请求断言后端拒绝。
+- **建议**：报告上游；本地无法单方面收紧，本 PR 不修复。
+- **处置**：owner 决定按现状接受合入，**F3 报告上游**（未报，未修复）。
 
 ### 已验证无问题的面
 
@@ -197,10 +214,24 @@ Boros agent 私钥、助记词、Telegram chat id、原始请求体。events 的
   事件 id 幂等按钱包；`loginKey` 含 wallet，换钱包即中止在途流。
 - **重放**：事件 id 由记录内容派生，重复发送后端幂等存储一次。
 
-## 8. 回归测试建议
+## 8. 本 Fork 合入时的附带修复与已知问题
+
+- **UserGuideHint role=note（接受）**：`web/src/components/UserGuideHint.tsx`
+  原用 `role="dialog"`，与 1.8.1 的 consent/settings 弹窗并存时 App 级测试
+  出现两个 dialog。已改为 `role="note"`（非模态提示本就不该占用 dialog
+  角色），owner 确认接受。
+- **App.setupOnce “opens settings once” 失败**：该用例在**纯 upstream
+  1.8.1 上同样失败**（/tmp 内 pristine upstream/main 复现），属上游自带
+  问题，非合并回归；本 Fork 按已知上游问题处理，不在此修复。
+- **满载超时（环境）**：本机满载下 `tests/unit/engine-dst.test.ts` 与
+  `tests/unit/rebalance-realize.test.ts` 部分用例超出默认 5s 超时；
+  以 `--testTimeout=30000` 复跑全部通过，且同样复现于 pristine upstream。
+
+## 9. 回归测试建议
 
 1. Off→On→Off 循环后断言队列文件不存在且 mock 后端调用数为 0（已存在）。
 2. Off 期间产生记录、On 后发送，断言 Off 期间的记录被 cursor 跳过（已存在）。
-3. `maskFreeText` 增加“短账户号”用例（若采纳 F2 加固）。
-4. 聊天回答中带 `<img src=x onerror=…>`、`javascript:` 链接，断言不渲染、
+3. Off 时 GET /api/sharing 与 PUT 关闭不触发 Boros agent-approval 读（已存在，本修订新增）。
+4. `maskFreeText` 增加“短账户号”用例（若采纳 F2 加固）。
+5. 聊天回答中带 `<img src=x onerror=…>`、`javascript:` 链接，断言不渲染、
    不请求（`chat.test.tsx` 已含部分用例）。
