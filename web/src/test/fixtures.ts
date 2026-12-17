@@ -536,6 +536,8 @@ export function makeOpportunityPair(overrides: Partial<OpportunityPair> = {}): O
     perpLongImUsd: OPP_NOTIONAL / 20,
     shortLeverageMax: 10,
     longLeverageMax: 20,
+    shortLeverage: 10,
+    longLeverage: 20,
   };
   const capitalUsd = 8 + 4 + capital.perpShortImUsd + capital.perpLongImUsd;
   return {
@@ -562,6 +564,7 @@ export function makeOpportunityPair(overrides: Partial<OpportunityPair> = {}): O
       perpEntrySlippageUsd,
       perpExitFeesUsd,
       perpExitSlippageUsd,
+      perpCloseUsd: perpExitFeesUsd + perpExitSlippageUsd,
       totalUsd,
       annualizedApr: totalUsd / OPP_NT,
     },
@@ -571,6 +574,7 @@ export function makeOpportunityPair(overrides: Partial<OpportunityPair> = {}): O
     netFixedAprOnCapital: estProfitUsd / (capitalUsd * (OPP_NT / OPP_NOTIONAL)),
     effectiveLeverage: OPP_NOTIONAL / capitalUsd,
     estProfitUsd,
+    perpMidUsd: 3_000,
     secondsToMaturity: OPP_SECONDS_TO_MATURITY,
     reasons: [],
     ...overrides,
@@ -608,6 +612,8 @@ export function makeSpreadOpportunityPair(overrides: Partial<OpportunityPair> = 
     perpLongImUsd: OPP_NOTIONAL / 20,
     shortLeverageMax: 10,
     longLeverageMax: 20,
+    shortLeverage: 10,
+    longLeverage: 20,
   };
   const capitalUsd = SPREAD_BOROS_IM + capital.perpShortImUsd + capital.perpLongImUsd;
   return {
@@ -642,6 +648,7 @@ export function makeSpreadOpportunityPair(overrides: Partial<OpportunityPair> = 
       perpEntrySlippageUsd,
       perpExitFeesUsd,
       perpExitSlippageUsd,
+      perpCloseUsd: perpExitFeesUsd + perpExitSlippageUsd,
       totalUsd,
       annualizedApr: totalUsd / nt,
     },
@@ -651,6 +658,7 @@ export function makeSpreadOpportunityPair(overrides: Partial<OpportunityPair> = 
     netFixedAprOnCapital: estProfitUsd / (capitalUsd * (nt / OPP_NOTIONAL)),
     effectiveLeverage: OPP_NOTIONAL / capitalUsd,
     estProfitUsd,
+    perpMidUsd: 3_000,
     secondsToMaturity,
     reasons: [],
     ...overrides,
@@ -686,6 +694,7 @@ export function makeOpportunitiesResult(
       borosEntry: 'market',
       entryMode: 'both-market',
       exitMode: 'close',
+      leverageShare: 1,
     },
     warnings: [],
     ...overrides,
@@ -2480,7 +2489,8 @@ function acctTab(b: BorrowBook, refused: RealizeRefusal | null, custom: number |
   const all = b.upnl > 0 ? acctRealize(b.upnl, refused, clearDebt ? null : (custom ?? 25_000)) : null;
   const wholeOf = (plan: RealizePlan | null): SliceOption | null => (plan?.legs[0] ? sliceRow(plan.legs[0].qty * b.mid, b.mid, 1e12, true) : null);
   return {
-    pool: 'HYPERLIQUID', pools: ['HYPERLIQUID'], clearDebt, all, custom: null,
+    exchange: 'HYPERLIQUID', pool: 'HYPERLIQUID', pools: ['HYPERLIQUID'],
+    accounts: [{ exchange: 'HYPERLIQUID', pool: 'HYPERLIQUID', upnlUsd: b.upnl }], clearDebt, all, custom: null,
     slices: { clearDebt: wholeOf(clearDebt), all: wholeOf(all), custom: null },
     twapDefault: TWAP_OFF_TARGETS,
     transfers: { clearDebt: refused ? null : transferOf(b, clearDebt ? b.realized : 0), all: refused ? null : transferOf(b, b.upnl), custom: null },

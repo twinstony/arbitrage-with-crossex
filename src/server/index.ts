@@ -46,6 +46,11 @@ import { createTelegramSync, readTriggerCoins } from './telegram/sync';
 import { assetViewBuilderFor } from './routes/assetView';
 import { configuredRoot, createPairPricer } from './routes/borosPair';
 import { readInstallInfo, readLocalVersion } from './version';
+import { readAgentApproval } from './borosAgentApproval';
+import { createSharingService } from './sharing/service';
+import { createReconciler, type Reconciler } from './sharing/reconcile';
+import { reconcileSources } from './sharing/reconcileSources';
+import { type SnapshotReader, snapshotReaderFor } from './sharing/snapshot';
 
 // Outbound fetch traffic (Boros, the fwalert webhook, the update check) rides
 // the HTTP(S)_PROXY env when one is set — direct egress simply fails on some
@@ -169,6 +174,7 @@ const keepAwake: { current: ReturnType<typeof startKeepAwake> | null } = { curre
     clock: { now: () => Date.now() },
     onFinish: () => {
       telegramSync.requestSync('deal');
+      sharing.nudge();
       keepAwake.current?.update();
     },
     onSleep: (gap) => {
@@ -242,6 +248,20 @@ const telegramBot = createBotClient({
 });
 const telegramStatus = new TelegramStatus();
 let pairPricer: ReturnType<typeof createPairPricer> | null = null;
+const loadRebate = async () => {
+  const client = currentRebateClient(appDeps);
+  if (!client) return null;
+  try {
+    const { value } = await cache.get(
+      `boros:rebate:${process.env.BOROS_ROOT_ADDRESS?.toLowerCase() ?? ''}`,
+      TTL.boros,
+      async () => (await client.status()).rebate,
+    );
+    return value;
+  } catch {
+    return null;
+  }
+};
 const telegramSync = createTelegramSync({
   dataDir,
   bot: telegramBot,
@@ -252,20 +272,7 @@ const telegramSync = createTelegramSync({
     buildAssetView: (params) => assetViewBuilderFor(appDeps)(params),
     loadMarkets: (fresh) => (pairPricer ??= createPairPricer(appDeps)).loadMarkets(fresh),
     price: (body, fresh) => (pairPricer ??= createPairPricer(appDeps)).priceRequest(body, fresh),
-    loadRebate: async () => {
-      const client = currentRebateClient(appDeps);
-      if (!client) return null;
-      try {
-        const { value } = await cache.get(
-          `boros:rebate:${process.env.BOROS_ROOT_ADDRESS?.toLowerCase() ?? ''}`,
-          TTL.boros,
-          async () => (await client.status()).rebate,
-        );
-        return value;
-      } catch {
-        return null;
-      }
-    },
+    loadRebate,
     now: Date.now,
   }),
   port,
@@ -287,6 +294,50 @@ const telegramLink = createTelegramLink({
   onRestored: () => telegramSync.requestSync('restored'),
 });
 
+const transferJobs = new TransferFile(dataDir);
+let readSnapshot: SnapshotReader | null = null;
+let reconciler: Reconciler | null = null;
+const sharing = createSharingService({
+  dataDir,
+  status: telegramStatus,
+  readSnapshot: (wallet, viewTimeoutMs) => (readSnapshot ??= snapshotReaderFor(appDeps, loadRebate))(wallet, viewTimeoutMs),
+  records: { store: engine?.store, rebalance: rebalanceJobs, transfer: transferJobs, twaps: twapJobs },
+  fetchImpl: resolveBorosFetch(),
+  appVersion: readLocalVersion(repoRoot),
+  onOutcome: (event) => reconciler?.outcome(event),
+  // Boros must still accept the agent key: a stored key it never approved, or
+  // one that expired, is not a login. "Unknown" (Boros unreachable) keeps it.
+  checkLogin: async (login) => {
+    const approval = await readAgentApproval(resolveBorosFetch(), { root: login.root, accountId: 0, agentPrivateKey: login.agentPrivateKey });
+    return approval.state !== 'not-approved' && approval.state !== 'expired';
+  },
+});
+reconciler = createReconciler({
+  now: Date.now,
+  context: () => {
+    const ctx = sharing.context();
+    return ctx ? { key: ctx.loginKey, root: ctx.login.root } : null;
+  },
+  watch: (ctrl) => void sharing.watch(ctrl),
+  record: (event) => sharing.record(event),
+  schedule: (run, ms) => {
+    const timer = setTimeout(run, ms);
+    timer.unref();
+    return () => clearTimeout(timer);
+  },
+  ...reconcileSources({
+    cache,
+    borosFetch: resolveBorosFetch(),
+    getClients,
+    store: engine?.store,
+    rebalance: rebalanceJobs,
+    twaps: twapJobs,
+  }),
+});
+// The queue is saved about once a second; this saves the last second too on
+// a normal exit. A kill by signal loses it, like a crash.
+process.once('exit', () => sharing.stop());
+
 const webDist = path.join(repoRoot, 'web', 'dist');
 
 const appDeps = {
@@ -304,11 +355,28 @@ const appDeps = {
   rebalance: {
     jobs: rebalanceJobs,
     interest: new InterestFile(dataDir),
-    onDone: () => telegramSync.requestSync('rebalance'),
+    onDone: () => {
+      telegramSync.requestSync('rebalance');
+      sharing.nudge();
+    },
   },
-  twaps: { jobs: twapJobs, watch: twapWatch, onDone: () => telegramSync.requestSync('rebalance') },
-  transfer: { jobs: new TransferFile(dataDir), onDone: () => telegramSync.requestSync('transfer') },
+  twaps: {
+    jobs: twapJobs,
+    watch: twapWatch,
+    onDone: () => {
+      telegramSync.requestSync('rebalance');
+      sharing.nudge();
+    },
+  },
+  transfer: {
+    jobs: transferJobs,
+    onDone: () => {
+      telegramSync.requestSync('transfer');
+      sharing.nudge();
+    },
+  },
   telegram: { link: telegramLink, sync: telegramSync, status: telegramStatus, bot: telegramBot, wallet: configuredRoot },
+  sharing: { service: sharing },
   getBorosOrders: () => borosOrdersRef.current,
   borosAgent: {
     envPath,
@@ -318,7 +386,11 @@ const appDeps = {
     },
     // A new login syncs Telegram alerts for this wallet now, not at the next
     // 5-minute sync.
-    onApproved: () => telegramSync.requestSync('login'),
+    onApproved: () => {
+      telegramSync.requestSync('login');
+      sharing.loginChanged();
+    },
+    onLoginChanged: () => sharing.loginChanged(),
   },
   credentials: {
     envPath,
@@ -405,7 +477,7 @@ app
     // fwalert 推送。模块自己读 env（SETTLEMENT_CARRY_ENABLED，默认 off）。
     startSettlementCarry();
     void telegramLink.settled().then(() => telegramSync.start());
-
+    sharing.start();
     const shown = host === '127.0.0.1' ? 'localhost' : host;
     console.log(`arb-tools server listening on http://${shown}:${port}`);
   })
