@@ -73,6 +73,7 @@ interface OpportunitiesQuery {
   entryMode?: string;
   exitMode?: string;
   feeTier?: string;
+  leverageShare?: string;
   fresh?: string;
 }
 
@@ -104,6 +105,16 @@ function parseCapitalUsd(raw: string | undefined): number | undefined {
       `invalid capitalUsd (expected ${MIN_CAPITAL_USD}–${MAX_CAPITAL_USD})`,
       'validation',
     );
+  }
+  return n;
+}
+
+/** Share of each venue's max leverage, in (0, 1]; absent = max leverage. */
+function parseLeverageShare(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0 || n > 1) {
+    throw new CoreError('invalid leverageShare (expected a share in (0, 1])', 'validation');
   }
   return n;
 }
@@ -217,6 +228,8 @@ export interface ScanParams {
   /** 按资金定价（1.7.8）：每对按自身名义值定价，使其占用的保证金等于该资金；
    * 设置时 notionalUsd 被忽略。 */
   capitalUsd?: number;
+  /** 上游 1.8.1：每条对冲腿的开仓杠杆取 `venue max × leverageShare`，缺省 = max。 */
+  leverageShare?: number;
   /** fresh=1 also busts the keys shared with /api/strategy, /api/symbols,
    * /api/leverage and /api/fees — deliberate: a manual refresh here means
    * "re-read upstream". */
@@ -237,7 +250,7 @@ export async function scanOpportunities(
   // scan — the opportunity math is a pure module and never reads the environment.
   const envTakerFee = Number(process.env.BOROS_TAKER_FEE_OVERRIDE);
   const takerFeeOverride = Number.isFinite(envTakerFee) ? envTakerFee : undefined;
-  const { notionalUsd, capitalUsd, borosEntry, entryMode, exitMode, feeTier, fresh } = params;
+  const { notionalUsd, capitalUsd, borosEntry, entryMode, exitMode, feeTier, leverageShare, fresh } = params;
 
   const { value: allMarkets, stale } = await deps.cache.get(
     'boros:markets',
@@ -400,7 +413,7 @@ export async function scanOpportunities(
       nowSec,
       crossexVenues,
     },
-    { notionalUsd, capitalUsd, borosEntry, entryMode, exitMode, takerFeeOverride },
+    { notionalUsd, capitalUsd, borosEntry, entryMode, exitMode, leverageShare, takerFeeOverride },
   );
   return {
     result: { ...result, warnings: [...new Set([...warnings, ...result.warnings])] },
@@ -415,6 +428,7 @@ export function opportunitiesRoutes(deps: AppDeps) {
       const params: ScanParams = {
         notionalUsd: parseNotionalUsd(query.notionalUsd),
         capitalUsd: parseCapitalUsd(query.capitalUsd),
+        leverageShare: parseLeverageShare(query.leverageShare),
         borosEntry: parseMode<BorosEntryMode>(query.borosEntry, ['mark', 'market'], 'market', 'borosEntry'),
         entryMode: parseMode<EntryMode>(
           query.entryMode,
